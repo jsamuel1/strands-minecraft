@@ -27,6 +27,7 @@ import { wireBodyRails } from '../body-rails.js';
 import { systemNoteFor, classifyMessage } from '../chatrail.js';
 import { inventoryHighlights } from '../digest.js';
 import { carriedView, countCarried } from '../tools/helpers.js';
+import { budgetTools, type EpisodeBudget } from './budget.js';
 import { errorOutcome, toOutcome, type Body, type BodyEvent, type BodySnapshot, type ToolOutcome, type Vec } from './body.js';
 
 /** Reflexes that move the body or collect on their own — off for every arm, so a gain is the brain's. */
@@ -84,6 +85,7 @@ export class Rig implements Body {
   private seq = 0;
   private busy = false;
   private inFlight = 0;
+  private budget: EpisodeBudget | null = null;
   sentinel: SentinelHandle | null = null;
   reflexes: ReflexHandle | null = null;
 
@@ -92,7 +94,8 @@ export class Rig implements Body {
     // capture_view needs the prismarine viewer (a port + headless Chrome) — not part of the benchmark.
     const base = allTools(bot).filter((t) => t.toolSpec.name !== 'capture_view');
     const guarded = guardTools(base, { epoch: body.epoch, detail: () => `The body was ${bot.username} at the time of the drop.` });
-    this.tools = countingTools(guarded, this.counters, this.toolCounts);
+    // Budget outermost: a refused call never reaches the counters or the body.
+    this.tools = budgetTools(countingTools(guarded, this.counters, this.toolCounts), () => this.budget);
     if (opts.rails === false) return;
     const note = (text: string) => this.push('note', text);
     const reflex = (name: string, prompt: string) => this.push('reflex', prompt, name);
@@ -122,6 +125,8 @@ export class Rig implements Body {
   drainEvents(): BodyEvent[] { const e = this.events; this.events = []; return e; }
 
   setBusy(b: boolean) { this.busy = b; }
+
+  setBudget(b: EpisodeBudget) { this.budget = b; }
 
   async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
     const t = this.tools.find((x) => x.toolSpec.name === tool);

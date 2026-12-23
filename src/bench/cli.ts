@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { TASKS } from './tasks.js';
 import { createDecisionModel, resolveDecisionSpec } from './decider.js';
 import { HARNESS } from './episode.js';
+import { limitsFor } from './budget.js';
 import { PROFILES, policyCfg } from './policy.js';
 import { BENCH_BODY_ENV, type Arm } from './runner.js';
 import { worldCfg, World } from './world.js';
@@ -113,7 +114,11 @@ export function buildRunManifest(p: { runId: string; arms: string[]; tasks: stri
     started_at: p.startedAt,
     argv: p.argv,
     world: { image: worldCfg.image, resolved_image: p.resolvedImage, version: worldCfg.version, seed: worldCfg.seed, difficulty: 'easy', mode: 'survival', tmpfs: '/data:size=3g' },
-    task_budgets: Object.fromEntries(p.tasks.map((id) => [id, { steps: TASKS[id].maxSteps, wall_s: TASKS[id].maxWallS }])),
+    // The same for every arm. null = uncapped.
+    task_budgets: Object.fromEntries(p.tasks.map((id) => {
+      const l = limitsFor(TASKS[id]);
+      return [id, { actions: l.actions, model_calls: l.modelCalls, state_chars: l.stateChars, wall_s: l.wallS }];
+    })),
     policy: {
       ...policyCfg,
       profiles: Object.fromEntries(p.arms.filter((a) => a !== 'agent').map((a) => [a, { ...(a === 'decider' ? PROFILES.decider : PROFILES.jev) }])),
@@ -189,7 +194,7 @@ async function runCmd(flags: Record<string, string>) {
       const rows = existsSync(join(out, 'episodes.jsonl')) ? readFileSync(join(out, 'episodes.jsonl'), 'utf8') : '';
       const wrote = rows.split('\n').some((l) => { try { const x = JSON.parse(l); return x.arm === arm && x.task === task && x.episode === i; } catch { return false; } });
       if (!wrote) {
-        appendFileSync(join(out, 'episodes.jsonl'), `${JSON.stringify({ run_id: runId, arm, task, episode: i, harness: 'sdk-native-v1', success: false, error: `episode process exited ${r.status ?? r.signal} without a row`, started_at: new Date().toISOString() })}\n`);
+        appendFileSync(join(out, 'episodes.jsonl'), `${JSON.stringify({ run_id: runId, arm, task, episode: i, harness: HARNESS, success: false, error: `episode process exited ${r.status ?? r.signal} without a row`, started_at: new Date().toISOString() })}\n`);
       }
     }
   }

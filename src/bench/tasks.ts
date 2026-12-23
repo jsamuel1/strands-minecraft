@@ -21,14 +21,14 @@ export interface Task {
   id: string;
   goal: string;
   check: (s: BodyState) => [boolean, number];
-  /** Decisions (policy arms) / turns (agent arms). UNCAPPED_STEPS = none. */
+  /** v3's step number. Not a cap here: the shared action and model-call caps derive from it (budget.ts). UNCAPPED_STEPS = none. */
   maxSteps: number;
   maxWallS: number;
   /** RCON commands that shape the world before the bot acts. Never gives items. */
   setup: readonly string[];
 }
 
-/** A step cap this large means "no step limit": the wall-clock cap binds. Shown to the model as null. */
+/** This large means "no count limit": the wall-clock cap binds. Shown to the model as null. */
 export const UNCAPPED_STEPS = 10_000;
 
 const sum = (s: BodyState, pred: (n: string) => boolean) =>
@@ -50,7 +50,8 @@ function woodTools(s: BodyState): [boolean, number] {
 
 function survive(s: BodyState): [boolean, number] {
   const deaths = s.counters?.deaths ?? 0;
-  const t = s.timeOfDay ?? 0;
+  // A missing clock keeps the last one seen; it is never dawn.
+  const t = s.timeOfDay ?? s._lastTimeOfDay ?? 0;
   const done = deaths === 0 && !!s._passedNight;
   return [done, done ? 1 : deaths ? 0 : +Math.min(1, Math.max(0, t - 13000) / 10000).toFixed(3)];
 }
@@ -74,10 +75,14 @@ export function applyMarks(
 ): BodyState {
   if (marks.tablesAtStart === undefined) marks.tablesAtStart = tablesNear;
   else if (!marks.placedTable && tablesNear > marks.tablesAtStart) marks.placedTable = true;
-  const t = s.timeOfDay ?? 0;
-  const wrapped = marks.lastTimeOfDay !== undefined && marks.lastTimeOfDay >= 12000 && t < 1000;
-  if (t >= 13000 || wrapped) marks.sawNight = true;
-  if (wrapped || (marks.sawNight && t >= 0 && t < 1000)) marks.passedNight = true;
-  marks.lastTimeOfDay = t;
+  const t = s.timeOfDay;
+  // Only a clock that was read can prove night or dawn. A missing sample changes
+  // nothing, so the wrap is judged against the last tick actually seen.
+  if (typeof t === 'number' && Number.isFinite(t)) {
+    const wrapped = marks.lastTimeOfDay !== undefined && marks.lastTimeOfDay >= 12000 && t < 1000;
+    if (t >= 13000 || wrapped) marks.sawNight = true;
+    if (wrapped || (marks.sawNight && t >= 0 && t < 1000)) marks.passedNight = true;
+    marks.lastTimeOfDay = t;
+  }
   return { ...s, _placedTable: !!marks.placedTable, _passedNight: !!marks.passedNight, _lastTimeOfDay: marks.lastTimeOfDay };
 }

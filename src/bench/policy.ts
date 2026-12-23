@@ -16,6 +16,7 @@
  *   60 tools the LLM agent arm calls.
  */
 import { DecisionModel, Uncertain, type Question } from '@strands-agents/sdk';
+import { pyJson, stateCharsCap } from './budget.js';
 import { short, type Body, type BodyEvent, type BodySnapshot, type ToolOutcome, type Vec } from './body.js';
 import { checkAction, takeSnapshot, type ActionMeta } from './verify.js';
 import { SelfHostedDecisionModel, type BenchQuestion } from './decider.js';
@@ -44,7 +45,7 @@ export const policyCfg = {
   waitS: num('POLICY_WAIT_S', 5),
 };
 
-/** How much decision state one model is shown — its operating point, recorded per episode. */
+/** How the decision state is projected for one model, recorded per episode. `stateChars` is the shared cap (budget.ts). */
 export interface ContextProfile {
   name: string;
   stateChars: number;
@@ -56,13 +57,15 @@ export interface ContextProfile {
 }
 
 /**
- * v3's profiles (config.py). `decider` is v3's hobson profile: strands-decider
- * serves a 4,096-token window; 7,500 chars of state is ≤ ~3.6k Qwen3.5 tokens at
- * the measured 2.11–2.74 chars/token, leaving room for a 12-option question.
+ * v3's hobson profile (config.py), now the same for every scored policy arm.
+ * strands-decider serves a 4,096-token window; 7,500 chars of state is ≤ ~3.6k
+ * Qwen3.5 tokens at the measured 2.11–2.74 chars/token, leaving room for a
+ * 12-option question. v3 gave Jev 48,000 chars and 64 steps instead.
  */
+const SHARED = { stateChars: stateCharsCap(), historySteps: num('POLICY_HISTORY_STEPS', 12), eventChars: 120, maxEvents: 6, previousStates: true, outcomeChars: 240 };
 export const PROFILES: Readonly<Record<string, ContextProfile>> = Object.freeze({
-  decider: { name: 'decider', stateChars: num('POLICY_STATE_CHARS_DECIDER', 7_500), historySteps: num('POLICY_HISTORY_STEPS_DECIDER', 12), eventChars: 120, maxEvents: 6, previousStates: true, outcomeChars: 240 },
-  jev: { name: 'jev', stateChars: num('POLICY_STATE_CHARS_JEV', 48_000), historySteps: num('POLICY_HISTORY_STEPS_JEV', 64), eventChars: 120, maxEvents: 6, previousStates: true, outcomeChars: 240 },
+  decider: { name: 'decider', ...SHARED },
+  jev: { name: 'jev', ...SHARED },
   clm: { name: 'clm', stateChars: 6_000, historySteps: 6, eventChars: 60, maxEvents: 6, previousStates: false, outcomeChars: 120 },
 });
 
@@ -502,23 +505,36 @@ export function dropEmpty(d: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-/**
- * JSON text in Python `json.dumps(v, ensure_ascii=False)` default form (`, ` and
- * `: ` separators). v3 measured its state budget with exactly this, so the
- * budget here means the same number of characters.
- */
-export function pyJson(v: unknown): string {
-  if (v === null || v === undefined) return 'null';
-  if (Array.isArray(v)) return `[${v.map(pyJson).join(', ')}]`;
-  if (typeof v === 'object') return `{${Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== undefined).map(([k, x]) => `${JSON.stringify(k)}: ${pyJson(x)}`).join(', ')}}`;
-  if (typeof v === 'number' && Number.isInteger(v) && !Object.is(v, -0)) return String(v);
-  return JSON.stringify(v);
+/** Drop one item from a list or record; false when nothing is left to drop. Copies, never mutates the source. */
+function dropOne(holder: Record<string, unknown>, key: string, end: 'first' | 'last'): boolean {
+  const v = holder[key];
+  if (Array.isArray(v) && v.length) { holder[key] = end === 'first' ? v.slice(1) : v.slice(0, -1); return true; }
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const entries = Object.entries(v);
+    if (!entries.length) return false;
+    holder[key] = Object.fromEntries(end === 'first' ? entries.slice(1) : entries.slice(0, -1));
+    return true;
+  }
+  return false;
 }
+
+const nearbyTrim = (key: string) => (s: Record<string, unknown>) => !!s.nearby && dropOne(s.nearby as Record<string, unknown>, key, 'last');
+
+/** What goes once history is gone: old events first, the farthest of each list, the bag last. */
+const TRIM_ORDER: ReadonlyArray<(s: Record<string, unknown>) => boolean> = [
+  (s) => dropOne(s, 'events_since_last_step', 'first'),
+  (s) => dropOne(s, 'advancements', 'first'),
+  (s) => dropOne(s, 'action_tally', 'first'),
+  ...['mobs', 'furnace', 'crafting_table', 'ores', 'stone', 'trees'].map(nearbyTrim),
+  (s) => dropOne(s, 'threats', 'last'),
+  (s) => dropOne(s, 'inventory', 'last'),
+];
 
 /**
  * The projection the model judges from, bounded by the profile's char budget.
- * `recent_actions[i]` and `previous_states[i]` describe the same step. Trimmed
- * oldest-first; `action_tally`, `advancements` and `budget` always stay.
+ * `recent_actions[i]` and `previous_states[i]` describe the same step and are
+ * trimmed first, oldest first. If the rest is still too large, the least useful
+ * remaining facts go in TRIM_ORDER. Never returns a state over the cap.
  * Size is measured as v3 measured it (`pyJson`).
  */
 export function decisionState(goal: string, ob: Observation, steps: Step[], budget: Record<string, unknown>, profile: ContextProfile): Record<string, unknown> {
@@ -544,10 +560,13 @@ export function decisionState(goal: string, ob: Observation, steps: Step[], budg
   };
   if (profile.previousStates) state.previous_states = window.map((s) => s.before);
   state = dropEmpty(state);
-  while (pyJson(state).length > profile.stateChars && Array.isArray(state.recent_actions) && state.recent_actions.length) {
+  const over = () => pyJson(state).length > profile.stateChars;
+  while (over() && Array.isArray(state.recent_actions) && state.recent_actions.length) {
     state.recent_actions = (state.recent_actions as unknown[]).slice(1);
     if (Array.isArray(state.previous_states)) state.previous_states = (state.previous_states as unknown[]).slice(1);
   }
+  for (const trim of TRIM_ORDER) while (over() && trim(state)) { /* one item at a time */ }
+  if (over()) throw new Error(`decision state cannot fit the shared ${profile.stateChars}-char cap`);
   return dropEmpty(state);
 }
 

@@ -9,6 +9,8 @@
  * have decoded from JSON text, and a thrown tool is `ok: false` (MCP isError).
  */
 
+import type { EpisodeBudget } from './budget.js';
+
 export interface ToolOutcome {
   /** Transport: the call returned without throwing. NOT whether it worked (verify.ts decides that). */
   ok: boolean;
@@ -48,6 +50,8 @@ export interface Body {
   drainEvents(): BodyEvent[];
   /** A brain turn is in flight: idle reflexes keep off the legs. */
   setBusy(busy: boolean): void;
+  /** Charge every later tool call, from any arm, to this episode's budget. */
+  setBudget(budget: EpisodeBudget): void;
 }
 
 /** A tool's raw return → outcome. Strings stay strings; objects travel as JSON text, as over MCP. */

@@ -11,8 +11,9 @@ import { join } from 'node:path';
 import { DecisionModel, FunctionTool, Model, ModelError, type DecisionCallOptions, type DecisionInput, type DecisionResult, type Question, type StreamOptions, type Message } from '@strands-agents/sdk';
 import type { Body, BodyEvent, BodySnapshot, ToolOutcome, Vec } from '../src/bench/body.js';
 import { toOutcome } from '../src/bench/body.js';
-import { candidates, decisionState, dropEmpty, buildQuestions, PolicyBrain, PROFILES, pyJson, stepOutcome, cleanOutcome, formatEvents, boxPlan, type Observation, type Step } from '../src/bench/policy.js';
+import { candidates, decisionState, dropEmpty, buildQuestions, PolicyBrain, PROFILES, stepOutcome, cleanOutcome, formatEvents, boxPlan, type Observation, type Step } from '../src/bench/policy.js';
 import { checkAction, toolReason, type Snapshot } from '../src/bench/verify.js';
+import { pyJson, type EpisodeBudget } from '../src/bench/budget.js';
 import { SUITE, TASKS, UNCAPPED_STEPS, applyMarks } from '../src/bench/tasks.js';
 import { runPolicy, runAgent, buildAgent, type Clock } from '../src/bench/loops.js';
 import { BENCH_BODY_ENV } from '../src/bench/runner.js';
@@ -34,6 +35,7 @@ class FakeBody implements Body {
   calls: Array<[string, Record<string, unknown>]> = [];
   events: BodyEvent[] = [];
   busy: boolean[] = [];
+  budget: EpisodeBudget | null = null;
   /** dig_vein reports success text but the world can be told to give nothing (a "transport ok, no effect" case). */
   digGives = 5;
 
@@ -41,6 +43,7 @@ class FakeBody implements Body {
     return { pos: { ...this.pos }, health: 20, food: 20, inv: { ...this.inv }, foodPortions: 0, timeOfDay: this.time, isDay: this.time < 13000, threats: [], counters: { toolCalls: this.calls.length, toolErrors: 0, deaths: this.deaths, reconnects: 0 } };
   }
   async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+    if (this.budget && !this.budget.tryAction(tool)) return { ok: false, text: `Action budget exhausted: '${tool}' was not run.`, data: null };
     this.calls.push([tool, args]);
     if (tool === 'find_blocks') {
       const name = String(args.name);
@@ -61,6 +64,7 @@ class FakeBody implements Body {
   blocks(ps: Vec[]) { return ps.map((p) => ({ ...p, name: 'air', solid: false })); }
   drainEvents() { const e = this.events; this.events = []; return e; }
   setBusy(b: boolean) { this.busy.push(b); }
+  setBudget(b: EpisodeBudget) { this.budget = b; }
 }
 
 /** A native DecisionModel that answers from a script and records every request. */
@@ -212,18 +216,20 @@ test('policy episode: success is the world goal check, not the model; decisions 
   assert.equal(typeof model.seen[0].state, 'string');
   const sent = JSON.parse(model.seen[0].state as string);
   assert.equal(sent.goal, TASKS.logs16.goal);
-  assert.equal(sent.budget.step_cap, 20);
+  assert.deepEqual([sent.budget.action_cap, sent.budget.model_call_cap], [80, 80]);
 });
 
-test('policy episode: a model that claims success while the world shows none does not succeed (step cap binds)', async () => {
+test('policy episode: a model that claims success while the world shows none does not succeed (action cap binds)', async () => {
   const b = new FakeBody();
   b.digGives = 0;
   const model = new ScriptedModel(() => 'fell_tree_0');
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
   await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, {}, fakeClock(), { wait: noWait });
   assert.equal(ep.success, false);
-  assert.equal(ep.steps, TASKS.logs16.maxSteps);
-  assert.equal(ep.cap_hit, 'steps');
+  assert.equal(ep.actions_used, 80, 'dig_vein + collect_ground_items = 2 actions a step; perception is free');
+  assert.equal(ep.steps, 40);
+  assert.equal(b.calls.filter(([t]) => t === 'dig_vein' || t === 'collect_ground_items').length, 80, 'the body ran exactly the cap');
+  assert.deepEqual([ep.cap_hit, ep.budget_hit], ['steps', 'actions']);
   assert.ok(ep.decisions.every((d) => d.verdict === 'no_effect' && d.transport_ok === true), 'transport ok, world says no effect');
   const later = JSON.parse(model.seen[1].state as string);
   assert.equal(later.recent_actions[0].verdict, 'no_effect', 'the model is told the truth, never "ok"');
@@ -280,14 +286,14 @@ test('policy episode: each native decision receives the remaining wall budget as
   const model = new SignalModel();
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
   const timeoutMs: number[] = [];
-  await runPolicy(ep, model, PROFILES.decider, { ...TASKS.logs16, maxSteps: 2, maxWallS: 2 }, b, {}, clock, {
+  await runPolicy(ep, model, PROFILES.decider, { ...TASKS.logs16, maxSteps: 1, maxWallS: 3 }, b, {}, clock, {
     wait: noWait,
     timeoutSignal: (ms) => { timeoutMs.push(ms); return new AbortController().signal; },
   });
   assert.equal(model.signals.length, 2);
-  assert.deepEqual(timeoutMs, [2000, 1000], 'remaining wall budget reaches each native decision');
+  assert.deepEqual(timeoutMs, [3000, 2000], 'remaining wall budget reaches each native decision');
   assert.ok(model.signals.every((s) => !s.aborted));
-  assert.equal(ep.cap_hit, 'steps');
+  assert.deepEqual([ep.actions_used, ep.budget_hit], [4, 'actions']);
 });
 
 test('policy episode: episode-owned decision cancellation is a wall cap, not a provider failure', async () => {
@@ -338,6 +344,7 @@ test('agent episode: episode-owned cancellation before a tool is a zero-step wal
   const b = new FakeBody();
   const controller = new AbortController();
   const agent = {
+    model: {},
     addHook: () => {},
     invoke: async (_prompt: string, options: { cancelSignal: AbortSignal }) => {
       assert.equal(options.cancelSignal, controller.signal);
@@ -434,6 +441,7 @@ test('agent episode: a turn that reaches the goal after the wall deadline does n
   const timeoutMs: number[] = [];
   const signal = new AbortController().signal;
   const agent = {
+    model: {},
     addHook: () => {},
     invoke: async (_prompt: string, options: { cancelSignal: AbortSignal }) => {
       assert.equal(options.cancelSignal, signal);
@@ -486,6 +494,18 @@ test('task suite is v3\'s: ids, step caps and wall caps', () => {
   applyMarks({ inv: {}, timeOfDay: 12500, counters: { deaths: 0 } }, longTurn, 0);
   assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 999, counters: { deaths: 0 } }, longTurn, 0))[0], true,
     'one long turn spanning dusk through clock wrap still proves night passed');
+  const day = (timeOfDay: number | null) => ({ inv: {}, timeOfDay, counters: { deaths: 0 } });
+  const gap = {};
+  applyMarks(day(18000), gap, 0);
+  const missing = TASKS.night.check(applyMarks(day(null), gap, 0));
+  assert.equal(missing[0], false, 'a missing clock is not dawn');
+  assert.equal(missing[1], 0.5, 'progress holds at the last tick seen');
+  assert.equal(TASKS.night.check(applyMarks(day(23900), gap, 0))[0], false, 'still night after the gap');
+  applyMarks(day(null), gap, 0);
+  assert.deepEqual(TASKS.night.check(applyMarks(day(200), gap, 0)), [true, 1], 'a real wrap after a gap counts');
+  const neverRead = {};
+  applyMarks(day(null), neverRead, 0);
+  assert.equal(TASKS.night.check(applyMarks(day(500), neverRead, 0))[0], false, 'morning alone, with no night seen, proves nothing');
   const backwardsJitter = {};
   applyMarks({ inv: {}, timeOfDay: 5000, counters: { deaths: 0 } }, backwardsJitter, 0);
   assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 4999, counters: { deaths: 0 } }, backwardsJitter, 0))[0], false,
@@ -514,10 +534,16 @@ test('pct matches Python statistics.quantiles(method="inclusive")', () => {
 test('report: median (min–max), budget stars, infra kept out of fail', () => {
   const row = (o: Record<string, unknown>) => ({ _run: 'r', arm: 'decider', task: 'logs16', harness: 'sdk-native-v1', brain_commit: 'abc', strands_sdk: '1.24.0', success: true, error: null, model_calls: 4, decide_s: 1, loop_s: 50, cap_hit: null, ...o });
   const t = table([row({}), row({ success: false, model_calls: 20, loop_s: 100, cap_hit: 'steps' }), row({ error: 'docker: boom' })]);
-  assert.match(t, /\| decider \| r \| logs16 \| 3 \| 1 \| 1\+1 infra \| 12 \(4–20\*\) \| 1\.0 \(1\.0–1\.0\) \| 75 \(50–100\) \| 1\.3% \|/);
+  assert.match(t, /\| decider \| r \| logs16 \| 3 \| 1 \| 1\+1 infra \| 12 \(4–20\*\) \| – \| 1\.0 \(1\.0–1\.0\) \| 75 \(50–100\) \| 1\.3% \|/);
   assert.match(t, /Harness: sdk-native-v1@abc sdk 1\.24\.0/);
+  assert.match(t, /did not have equal budgets/, 'v1 step caps are not presented as one budget');
+  const v2 = (o: Record<string, unknown>) => row({ harness: 'sdk-native-v2', action_budget: 80, state_chars_budget: 7500, actions_used: 10, ...o });
+  const u = table([v2({}), v2({ success: false, model_calls: 30, actions_used: 80, cap_hit: 'steps', budget_hit: 'actions' })]);
+  assert.match(u, /\| 17 \(4–30\) \| 45 \(10–80\*\) \|/, 'the star is on the budget that ran out');
+  assert.match(u, /the same for every arm .*logs16 80\/80\/420s.*night ∞\/∞\/660s\. State per request: 7500 chars/);
+  assert.doesNotMatch(u, /did not have equal budgets/);
   const sparse = table([{ _run: 'r', arm: 'decider', task: 'night', success: false, error: 'episode process exited SIGKILL without a row', harness: 'sdk-native-v1' }]);
-  assert.match(sparse, /\| decider \| r \| night \| 1 \| 0 \| 0\+1 infra \| – \| – \| – \| – \|/, 'a lost episode is shown, never dropped');
+  assert.match(sparse, /\| decider \| r \| night \| 1 \| 0 \| 0\+1 infra \| – \| – \| – \| – \| – \|/, 'a lost episode is shown, never dropped');
 });
 
 test('results guard: new results only under bench-results/sdk-native; v3 results and existing run dirs are refused', () => {
@@ -579,12 +605,12 @@ test('failed image preflight never deletes unexpected scored state', async () =>
 test('run manifest records resolved world, budgets, policy profile and forced body configuration', async () => {
   const digest = 'itzg/minecraft-server@sha256:abc123';
   const m = buildRunManifest({ runId: 'r', arms: ['decider', 'agent'], tasks: ['logs16'], n: 2, startedAt: '2026-11-09T00:00:00Z', argv: ['run'], resolvedImage: digest });
-  assert.equal(m.harness, 'sdk-native-v1');
+  assert.equal(m.harness, 'sdk-native-v2');
   assert.equal(m.world.seed, '8675309');
   assert.equal(m.world.resolved_image, digest);
   assert.equal(episodeEnv(digest, { KEEP: 'yes', BENCH_MC_IMAGE: 'moving:latest' }).BENCH_MC_IMAGE, digest,
     'child episodes run the immutable image recorded by the parent manifest');
-  assert.deepEqual(m.task_budgets.logs16, { steps: 20, wall_s: 420 });
+  assert.deepEqual(m.task_budgets.logs16, { actions: 80, model_calls: 80, state_chars: 7500, wall_s: 420 });
   assert.equal(m.policy.profiles.decider.stateChars, PROFILES.decider.stateChars);
   assert.equal('agent' in m.policy.profiles, false);
   assert.deepEqual(m.body.env, BENCH_BODY_ENV);

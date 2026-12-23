@@ -5,7 +5,8 @@
  */
 import type { Decision } from './policy.js';
 
-export const HARNESS = 'sdk-native-v1';
+/** v2: one action, model-call and state budget for every arm. v1 rows had per-arm budgets, so they are a separate cohort. */
+export const HARNESS = 'sdk-native-v2';
 
 export interface Episode {
   run_id: string;
@@ -43,8 +44,17 @@ export interface Episode {
   actions: string[];
   decisions: Array<Record<string, unknown>>;
   error: string | null;
-  /** "steps" | "wall" | null (succeeded, infrastructure error, or terminal provider failure). */
+  /** v3's field: "steps" (a count budget ran out, see budget_hit) | "wall" | null (succeeded, infrastructure error, or terminal provider failure). */
   cap_hit: 'steps' | 'wall' | null;
+  /** Which shared budget ended the episode. */
+  budget_hit: 'actions' | 'model_calls' | 'wall' | null;
+  /** Shared caps, null = uncapped, and what the episode used of them (budget.ts). */
+  action_budget: number | null;
+  model_call_budget: number | null;
+  actions_used: number | null;
+  actions_refused: number | null;
+  /** Largest state any request carried, in the unit of state_chars_budget. */
+  state_chars_max: number | null;
   loop_s: number | null;
   decide_s: number | null;
   call_latencies_ms: number[];
@@ -71,7 +81,7 @@ export function newEpisode(p: Pick<Episode, 'run_id' | 'arm' | 'kind' | 'model_l
     deaths: 0, tokens_in: 0, tokens_out: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: null,
     latency_p50_ms: null, latency_p95_ms: null, server_latency_p50_ms: null, provider_errors: {}, error_samples: {},
     instance_type: null, throttles: 0, answering_models: [], final_inventory: {}, actions: [], decisions: [], error: null,
-    cap_hit: null, loop_s: null, decide_s: null, call_latencies_ms: [], state_chars_budget: null, history_steps_budget: null,
+    cap_hit: null, budget_hit: null, action_budget: null, model_call_budget: null, actions_used: null, actions_refused: null, state_chars_max: null, loop_s: null, decide_s: null, call_latencies_ms: [], state_chars_budget: null, history_steps_budget: null,
     context_profile: {}, harness: HARNESS, option_rendering: null, setup_s: null, mc_image: null,
   };
 }
