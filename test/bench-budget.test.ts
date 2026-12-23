@@ -222,7 +222,7 @@ function busyBody(): Body {
         : name.includes('oak_log') ? [at('oak_log', 1), at('oak_log', 2)] : name.includes('coal_ore') ? [at('coal_ore', 3), at('iron_ore', 4)] : name.includes('stone') ? [at('stone', 5)] : [];
       return { ok: true, text: '', data };
     },
-    blocks: () => [], stats: async () => ({ crafted: {}, placed: {} }), drainEvents: () => [], setBusy: () => {}, setBudget: () => {},
+    blocks: () => [], stats: async () => ({ crafted: {} }), drainEvents: () => [], setBusy: () => {}, setBudget: () => {},
   };
 }
 
@@ -337,14 +337,14 @@ test('a tool still running at the deadline is not waited for: rig.call and the r
 
 // ── server statistics ────────────────────────────────────────────────────────
 
-test('statistics: crafted and placed counts are absolute, and unlisted items keep their value', () => {
-  const s = { crafted: {}, placed: {} };
+test('statistics: crafted counts are absolute, and unlisted items keep their value', () => {
+  const s = { crafted: {} };
   const name = (id: number) => ({ 332: 'crafting_table', 913: 'wooden_pickaxe' })[id];
   applyStatistics(s, { entries: [{ categoryId: 2, statisticId: 332, value: 1 }, { categoryId: 8, statisticId: 332, value: 99 }] }, name);
-  assert.deepEqual(s, { crafted: {}, placed: { crafting_table: 1 } }, 'a found table that was placed is not a crafted one');
+  assert.deepEqual(s, { crafted: {} }, 'a found table that was placed is not a crafted one');
   applyStatistics(s, { entries: [{ categoryId: 1, statisticId: 332, value: 2 }, { categoryId: 1, statisticId: 5, value: 1 }] }, name);
   applyStatistics(s, { entries: [] }, name);
-  assert.deepEqual(s, { crafted: { crafting_table: 2 }, placed: { crafting_table: 1 } });
+  assert.deepEqual(s, { crafted: { crafting_table: 2 } });
 });
 
 /** A Rig whose connection answers statistics requests only when told to. */
@@ -386,14 +386,14 @@ test('rig.stats: each request gets its own answer, in order, and no answer is nu
 
 // ── the goal counts from when the world showed it ────────────────────────────
 
-/** A body whose bag and clock the test sets, and whose statistics answers take `delay` of clock time. */
+/** A body whose bag and clock the test sets. Every statistics request costs `delay` of clock time. */
 function slowServer(delay: number, o: { silent?: boolean } = {}) {
   const w = { t: 0, inv: {} as Record<string, number>, crafted: {} as Record<string, number>, asked: 0 };
   const base = busyBody();
   const body: Body = {
     ...base,
     state: () => ({ ...base.state(), inv: { ...w.inv } }),
-    stats: async () => { w.asked += 1; const then = { ...w.crafted }; w.t += delay; return o.silent ? null : { crafted: then, placed: {} }; },
+    stats: async () => { w.asked += 1; const then = { ...w.crafted }; w.t += delay; return o.silent ? null : { crafted: then }; },
   };
   return { w, body, clock: { now: () => w.t } };
 }
@@ -427,23 +427,170 @@ for (const [when, success] of [[1.75, true], [2.25, false]] as const) {
   });
 }
 
-test('wood_tools: a late answer describes the moment it was asked', async () => {
-  const { w, body } = slowServer(5);
-  const goal = new GoalWatch(capped('wood_tools', 2), body, () => w.t);
-  await goal.settle();
-  w.t = 1.5;
-  w.crafted = { crafting_table: 1, wooden_pickaxe: 1 };
-  await goal.settle();
-  goal.stop();
-  assert.deepEqual([goal.reachedAt, goal.unverified], [1.5, false]);
+const BOTH = { crafting_table: 1, wooden_pickaxe: 1 };
 
+/**
+ * A server on its own virtual clock. It works through its queue in order: a craft
+ * or a statistics request takes effect when it is HANDLED, and an answer lands
+ * some time after that. `until(t)` plays everything that falls due on the way,
+ * so time passes for the brain and the server together, whoever is waiting.
+ */
+function virtualServer() {
+  const due: Array<{ at: number; run: () => void }> = [];
+  const crafted: Record<string, number> = {};
+  const w = {
+    t: 0,
+    asked: 0,
+    /** Seconds from the n-th request to its handling, and from there to its arrival. */
+    delay: (_n: number): [handled: number, delivered: number] => [0, 0],
+    at(at: number, run: () => void) { due.push({ at, run }); due.sort((a, b) => a.at - b.at); },
+    craft(item: string, at: number) { w.at(at, () => { crafted[item] = 1; }); },
+    stats: () => new Promise<{ crafted: Record<string, number> }>((resolve) => {
+      const [handled, delivered] = w.delay(++w.asked);
+      w.at(w.t + handled, () => { const then = { ...crafted }; w.at(w.t + delivered, () => resolve({ crafted: then })); });
+    }),
+    async until(t: number) {
+      for (;;) {
+        while (due.length && due[0].at <= t) { const e = due.shift()!; w.t = Math.max(w.t, e.at); e.run(); }
+        await new Promise((r) => setImmediate(r)); // let whoever was waiting react at this moment
+        if (!due.length || due[0].at > t) break;
+      }
+      w.t = Math.max(w.t, t);
+    },
+  };
+  return w;
+}
+
+for (const [when, handled, delivered, reachedAt, unverified] of [
+  ['counted and answered in time, slowly', 0.05, 0.1, 1.9, false],
+  ['counted in time, answered after the deadline', 0.05, 0.45, null, true],
+  ['asked in time, but crafted and counted after the deadline', 0.5, 0, null, true],
+] as const) {
+  test(`wood_tools: ${when}: ${reachedAt === null ? 'unverified, never a success' : 'a success'}`, async () => {
+    const w = virtualServer();
+    const goal = new GoalWatch(capped('wood_tools', 2), { state: busyBody().state, stats: w.stats }, () => w.t);
+    await w.until(1.7);
+    w.craft('crafting_table', 1.75 + handled); // queued ahead of the request, handled with it
+    w.craft('wooden_pickaxe', 1.75 + handled);
+    await w.until(1.75);
+    w.delay = () => [handled, delivered];
+    goal.sample();
+    await w.until(2.5);
+    w.delay = () => [0, 0];
+    const settled = goal.settle();
+    await w.until(2.6);
+    await settled;
+    goal.stop();
+    assert.deepEqual([goal.reachedAt === null ? null : +goal.reachedAt.toFixed(2), goal.unverified], [reachedAt, unverified]);
+  });
+}
+
+test('wood_tools: crafted after the deadline is a miss', async () => {
   const late = slowServer(0);
   const missed = new GoalWatch(capped('wood_tools', 2), late.body, () => late.w.t);
   late.w.t = 2.5;
-  late.w.crafted = { crafting_table: 1, wooden_pickaxe: 1 };
+  late.w.crafted = BOTH;
   await missed.settle();
   missed.stop();
-  assert.deepEqual([missed.reachedAt, missed.unverified], [null, false], 'crafted after the deadline: a proven miss');
+  assert.deepEqual([missed.reachedAt, missed.unverified], [null, false]);
+});
+
+/**
+ * One wood_tools episode of either arm on the virtual server, capped at 2 s. Each
+ * acting call takes 0.9 s; the first crafts the table, the second the pickaxe.
+ */
+async function craftEpisode(kind: 'policy' | 'agent', delay: (n: number) => [number, number], o: { think?: number } = {}) {
+  const w = virtualServer();
+  w.delay = delay;
+  const items = ['crafting_table', 'wooden_pickaxe'];
+  const ran: string[] = [];
+  const act = async () => { await w.until(w.t + 0.9); const item = items.shift() ?? 'extra'; ran.push(item); w.craft(item, w.t); await w.until(w.t); return 'acted'; };
+  const think = async () => { if (ran.length === 2) await w.until(w.t + (o.think ?? 0)); };
+  const task = capped('wood_tools', 2);
+  const clock = { now: () => w.t };
+  const ep = episode(kind);
+  // The end of the episode may wait for answers: keep time moving while it does.
+  const idle = setInterval(() => { void w.until(w.t + 0.05); }, 20);
+  try {
+    if (kind === 'policy') {
+      const body = { ...busyBody(), stats: w.stats };
+      const call = body.call.bind(body);
+      body.call = async (tool, args) => { if (tool === 'dig_vein') await act(); return call(tool, args); };
+      class Thinks extends Answers {
+        protected override async _ask<const Q extends Record<string, Question>>(s: DecisionInput, q: Q, c: DecisionCallOptions): Promise<DecisionResult<Q>> { await think(); c.cancelSignal?.throwIfAborted(); return super._ask(s, q, c); }
+      }
+      await runPolicy(ep, new Thinks(undefined, 'fell_tree_0'), PROFILES.decider, task, body, clock, { wait: async () => {}, timeoutSignal: never });
+    } else {
+      const rig = rigWith([tool('act', act as never)]);
+      rig.stats = w.stats as never;
+      // One acting call per turn, then a closing answer: the next act needs a new turn.
+      const model = new ToolCaller([['act']]);
+      const talk = new ToolCaller([]);
+      const stream = model.stream.bind(model);
+      model.stream = async function* (m, opts) {
+        if (m.at(-1)!.content.some((b) => b.type === 'toolResultBlock')) { yield* talk.stream(m, opts); return; }
+        await think();
+        yield* stream(m, opts);
+      };
+      await runAgent(ep, buildAgent(model, rig.tools, 'test'), task, rig, clock, { timeoutSignal: never });
+    }
+  } finally { clearInterval(idle); }
+  return { ran, ep };
+}
+
+for (const kind of ['policy', 'agent'] as const) {
+  test(`${kind}: a slow answer that settles nothing costs no play time`, async () => {
+    const outcome = async (slow: number) => {
+      // Requests made up to the first craft get their answers late, the rest at once.
+      const table = kind === 'policy' ? 2 : 3;
+      const { ran, ep } = await craftEpisode(kind, (n) => [0, n > 1 && n <= table ? slow : 0]);
+      return { ran, success: ep.success, steps: ep.steps, goal: ep.time_to_goal_s, loop: ep.loop_s, hit: ep.budget_hit, error: ep.error };
+    };
+    const prompt = await outcome(0);
+    assert.deepEqual(prompt, { ran: ['crafting_table', 'wooden_pickaxe'], success: true, steps: 2, goal: 1.8, loop: 1.8, hit: null, error: null });
+    assert.deepEqual(await outcome(0.75), prompt, 'same actions, same result');
+  });
+
+  test(`${kind}: an answer that straddles the deadline is infrastructure, and waiting for it is not loop time`, async () => {
+    const { ran, ep } = await craftEpisode(kind, (n) => [0, n > 1 ? 0.75 : 0], { think: 0.3 });
+    assert.deepEqual(ran, ['crafting_table', 'wooden_pickaxe']);
+    assert.deepEqual([ep.success, ep.time_to_goal_s], [false, null]);
+    assert.match(ep.error!, /VerificationUnavailable/);
+    assert.ok(ep.loop_s! < 2.3, String(ep.loop_s));
+  });
+
+  test(`${kind}: proof that arrives during the next step ends it, and the step is not counted`, async () => {
+    const { ran, ep } = await craftEpisode(kind, (n) => [0, n > 1 ? 0.1 : 0], { think: 0.15 });
+    assert.deepEqual(ran, ['crafting_table', 'wooden_pickaxe'], 'nothing is done after the goal');
+    assert.deepEqual([ep.success, ep.steps, ep.time_to_goal_s, ep.error], [true, 2, 1.9, null]);
+    assert.deepEqual(ep.provider_errors, {});
+    if (kind === 'policy') assert.deepEqual([ep.decisions.length, ep.model_calls], [2, 3], 'the cancelled call was sent, so it is counted as a call');
+  });
+}
+
+test('policy: placing a table is checked from the spots around the body, without asking the server', async () => {
+  const body = busyBody();
+  let asked = 0;
+  body.stats = async () => { asked += 1; return null; };
+  const state = body.state();
+  body.state = () => ({ ...state, inv: { crafting_table: 1 } });
+  const world = new Map<string, string>();
+  const at = (p: { x: number; y: number; z: number }) => `${p.x},${p.y},${p.z}`;
+  body.blocks = (ps) => ps.map((p) => ({ ...p, name: world.get(at(p)) ?? 'air', solid: false }));
+  const call = body.call.bind(body);
+  let works = true;
+  body.call = async (tool, args = {}) => {
+    if (tool !== 'place_block') return call(tool, args);
+    if (args.x === 1 && args.z === 0) return { ok: false, text: 'occupied', data: null };
+    if (works) world.set(at(args as never), 'crafting_table');
+    return { ok: true, text: 'Placed crafting_table.', data: null };
+  };
+  const brain = new PolicyBrain(new Answers(undefined, 'place_crafting_table'), body, 'g', { profile: PROFILES.decider, wait: async () => {} });
+  assert.equal((await brain.step()).verdict, 'done');
+  assert.deepEqual([...world.keys()], ['-1,64,0']);
+  works = false;
+  assert.equal((await brain.step()).verdict, 'no_effect', 'the tool said so, but no spot changed');
+  assert.equal(asked, 0);
 });
 
 test('wood_tools: a server that does not answer is infrastructure, not a miss', async () => {
@@ -456,7 +603,7 @@ test('wood_tools: a server that does not answer is infrastructure, not a miss', 
 
 test('an unanswered check in time stays unproven when only a late answer shows the goal', async () => {
   const w = { t: 0, crafted: {} as Record<string, number>, answers: true };
-  const body = { state: busyBody().state, stats: async () => (w.answers ? { crafted: { ...w.crafted }, placed: {} } : null) };
+  const body = { state: busyBody().state, stats: async () => (w.answers ? { crafted: { ...w.crafted } } : null) };
   const goal = new GoalWatch(capped('wood_tools', 2), body, () => w.t);
   w.answers = false;
   w.t = 1.9;
@@ -464,7 +611,7 @@ test('an unanswered check in time stays unproven when only a late answer shows t
   assert.equal(goal.unverified, true);
   w.answers = true;
   w.t = 2.5;
-  w.crafted = { crafting_table: 1, wooden_pickaxe: 1 };
+  w.crafted = BOTH;
   await goal.settle();
   assert.deepEqual([goal.reachedAt, goal.unverified], [null, true]);
   w.crafted = {};

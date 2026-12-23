@@ -77,16 +77,14 @@ export function countingTools<T extends Tool>(tools: T[], counters: { toolCalls:
   }));
 }
 
-/** Statistic categories in the server's registry order; the packet names items by number. */
+/** "Crafted" in the server's registry of statistic categories; the packet names items by number. */
 const STAT_CRAFTED = 1;
-const STAT_USED = 2; // for a block item: placed
 
 /** Fold one `statistics` packet in. The server sends absolute values, and only those that changed. */
 export function applyStatistics(stats: PlayerStats, packet: unknown, itemName: (id: number) => string | undefined): void {
   for (const e of (packet as { entries?: Array<{ categoryId: number; statisticId: number; value: number }> })?.entries ?? []) {
-    const into = e.categoryId === STAT_CRAFTED ? stats.crafted : e.categoryId === STAT_USED ? stats.placed : null;
-    const name = into && itemName(e.statisticId);
-    if (into && name) into[name] = e.value;
+    const name = e.categoryId === STAT_CRAFTED && itemName(e.statisticId);
+    if (name) stats.crafted[name] = e.value;
   }
 }
 
@@ -101,7 +99,7 @@ export class Rig implements Body {
   private busy = false;
   private inFlight = 0;
   private budget: EpisodeBudget | null = null;
-  private readonly playerStats: PlayerStats = { crafted: {}, placed: {} };
+  private readonly playerStats: PlayerStats = { crafted: {} };
   private statsAsked: Array<(s: PlayerStats | null) => void> = [];
   sentinel: SentinelHandle | null = null;
   reflexes: ReflexHandle | null = null;
@@ -118,7 +116,7 @@ export class Rig implements Body {
       for (const answered of this.statsAsked.splice(0)) answered(null);
       (b as { _client?: StatsClient })._client?.on('statistics', (p) => {
         applyStatistics(this.playerStats, p, (id) => b.registry.items[id]?.name);
-        this.statsAsked.shift()?.({ crafted: { ...this.playerStats.crafted }, placed: { ...this.playerStats.placed } });
+        this.statsAsked.shift()?.({ crafted: { ...this.playerStats.crafted } });
       });
     });
     if (opts.rails === false) return;

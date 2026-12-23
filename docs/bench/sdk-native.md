@@ -119,7 +119,7 @@ released 1.64.0 wheel.
 | Body | Node sidecar over MCP | same modules in-process; one episode per child process |
 | Reflexes | item_magnet, elbow_room, idle_staring off; safety on | same |
 | Alphabet + candidates | policy.py | ported 1:1 (`src/bench/policy.ts`) |
-| Verdicts | verify.py, world-checked | ported (`src/bench/verify.ts`); placing a table is judged by the server's count, see [Changed checks](#changed-checks) |
+| Verdicts | verify.py, world-checked | ported (`src/bench/verify.ts`); placing a table is judged by the spots it was tried on, see [Changed checks](#changed-checks) |
 | Goal checks | tasks.py | logs16, cobble8 and iron1 same; **wood_tools and night differ**, see [Changed checks](#changed-checks) |
 | Decision state | aligned history, no empties, per-model char budget measured as `json.dumps` (Hobson 7,500, Jev 48,000) | same projection and unit (`pyJson`); **one cap for every arm**, 7,500 |
 | Questions per step | `next_action` + `last_step_succeeded` | same |
@@ -151,8 +151,8 @@ not re-scored, so compare wood_tools and night across harnesses with care.
   were nearby than at the start, so walking up to an existing one could pass, and
   counted tools in the bag however they got there. A crafted item still counts
   after it is placed, lost or worn out.
-- **place_crafting_table** is `done` when the server's count of tables this player
-  placed goes up. v3 looked for one more table within 4 blocks.
+- **place_crafting_table** is `done` when one of the spots it was tried on turns
+  into a table. v3 looked for one more table within 4 blocks.
 - **night** passes on the first clock read of the morning after a night read. v3
   needed a read in the first 1,000 ticks (50 s) of the day, so an arm with long
   steps could survive and still fail. A missing world time is ignored, never taken
@@ -161,17 +161,27 @@ not re-scored, so compare wood_tools and night across harnesses with care.
 ### When a goal counts
 
 `src/bench/goal.ts` samples the world after every acting tool call, once a second,
-and at the end of every step. A goal counts if a sample **read** before the wall
-deadline shows it, and `time_to_goal_s` is the time of that sample. How long the
-checking takes, or how long the agent's turn runs on afterwards, does not matter.
-v3 looked only at the end of a step, so a goal reached during a long turn could be
-missed.
+and at the end of every step. A goal counts only if the evidence for it is known
+to be from before the wall deadline. How long the agent's turn runs on afterwards
+does not matter. v3 looked only at the end of a step, so a goal reached during a
+long turn could be missed.
 
-- Only wood_tools asks the server for crafting counts. The server handles a
-  client's packets in order, so its answer describes the moment of the request,
-  however late it arrives.
-- If the server does not answer and later answers cannot settle it, the episode is
-  an infrastructure error (`VerificationUnavailable`), not a failure of the arm.
+- The bag, the clock and deaths are read from the body at once, so they are
+  evidence for the moment they are read.
+- Only wood_tools asks the server for crafting counts. The server counts at some
+  moment between the request and the arrival of its answer, and does not say when.
+  An answer that shows the goal and arrives before the deadline is a success, and
+  `time_to_goal_s` is its arrival (the goal was met by then). One that was asked
+  for in time but arrives after the deadline proves neither a success nor a miss.
+- If the answer never comes, or comes too late to prove either, and no later answer
+  shows the goal still unmet, the episode is an infrastructure error
+  (`VerificationUnavailable`), not a failure of the arm.
+- No arm waits for the server while its clock runs. The next step starts at once,
+  and answers are judged as they arrive. The wait for the last ones comes after the
+  loop and is not in `loop_s`. `progress` in the prompt is the latest judged value.
+- If proof arrives that the goal was met before the current step began, that step is
+  cancelled and not counted in `steps`. A model call it had already sent stays in
+  `model_calls`, and any action it had started stays in `actions_used`.
 - Any moment counts: 16 logs that are later crafted into planks were still
   collected.
 - A call still running at the deadline is seen by the one-second samples, so a goal

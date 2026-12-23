@@ -28,13 +28,11 @@ export interface Vec { x: number; y: number; z: number }
 export interface BodyEvent { seq: number; kind: string; text: string; name?: string }
 
 /**
- * What the SERVER says this player has crafted and placed, by item name. It
- * tells a table the bot made from one it found, which the bag and the blocks
- * nearby cannot.
+ * What the SERVER says this player has crafted, by item name. It tells a table
+ * the bot made from one it found, which the bag and the blocks nearby cannot.
  */
 export interface PlayerStats {
   crafted: Record<string, number>;
-  placed: Record<string, number>;
 }
 
 /** The facts the policy and the goal checks read, each step. */
@@ -56,7 +54,8 @@ export interface Body {
   call(tool: string, args?: Record<string, unknown>): Promise<ToolOutcome>;
   /**
    * Ask the server for the player's statistics (NOT a tool; no arm sees it). The
-   * answer describes the world as of this call, not of its arrival. null = no answer.
+   * answer describes some moment between this call and its arrival. null = no answer.
+   * It can take seconds: never wait for it while an arm's clock runs.
    */
   stats(): Promise<PlayerStats | null>;
   /** World-truth probe (NOT a tool; no arm sees it): what occupies each position. */

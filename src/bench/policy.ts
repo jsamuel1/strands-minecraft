@@ -182,13 +182,17 @@ export interface MacroAction {
 export const RING: Array<[number, number, number]> = [0, 1].flatMap((dy) =>
   ([[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]] as const).map(([dx, dz]) => [dx, dy, dz] as [number, number, number]));
 
-export async function placeNear(body: Body, item: string, deadline: Deadline = NO_DEADLINE): Promise<ToolOutcome> {
+/** The RING around where the body stands now. */
+export function ringSpots(body: Body): Vec[] {
   const p = body.state().pos ?? { x: 0, y: 0, z: 0 };
-  const [x0, y0, z0] = [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)];
+  return RING.map(([dx, dy, dz]) => ({ x: Math.floor(p.x) + dx, y: Math.floor(p.y) + dy, z: Math.floor(p.z) + dz }));
+}
+
+export async function placeNear(body: Body, item: string, deadline: Deadline = NO_DEADLINE, spots: Vec[] = ringSpots(body)): Promise<ToolOutcome> {
   let last: ToolOutcome = { ok: false, text: 'no spot tried', data: null };
-  for (const [dx, dy, dz] of RING) {
+  for (const spot of spots) {
     if (deadline.expired()) break;
-    last = await body.call('place_block', { item, x: x0 + dx, y: y0 + dy, z: z0 + dz });
+    last = await body.call('place_block', { item, ...spot });
     if (last.ok) return last;
   }
   return last;
@@ -208,7 +212,7 @@ type Wait = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 /** Run the steps in order; stop at the deadline, and at the first failure unless tolerant. */
 export async function runAction(a: MacroAction, body: Body, wait: Wait = sleep, deadline: Deadline = NO_DEADLINE): Promise<ToolOutcome[]> {
-  if (a.placeRing) return [await placeNear(body, 'crafting_table', deadline)];
+  if (a.placeRing) return [await placeNear(body, 'crafting_table', deadline, a.meta.spots)];
   const outs: ToolOutcome[] = [];
   for (const [tool, args] of a.steps) {
     if (deadline.expired()) { outs.push({ ok: false, text: `The episode time is over: '${tool}' was not run.`, data: null }); break; }
@@ -631,8 +635,10 @@ export interface Decision {
   reason: string;
   lastStepP: number | null;
   probabilitySum: number | null;
-  /** True when the episode deadline passed before an action could run. `error` is null if the model had answered. */
+  /** True when the step was cancelled before an action could run. `error` is null if the model had answered. */
   timedOut: boolean;
+  /** False when the step was cancelled before the request was sent. */
+  asked: boolean;
   request: { state: Record<string, unknown>; options: Record<string, string> };
 }
 
@@ -672,16 +678,19 @@ export class PolicyBrain {
     const request = { state, options };
     const n = this.decisions.length + 1;
     const stateChars = pyJson(state).length;
-    const base = { step: n, options: acts.length, stateChars, optionChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false } as const;
+    const base = { step: n, options: acts.length, stateChars, optionChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false, asked: true } as const;
     const t0 = performance.now();
     let resp;
+    let asked = false;
     try {
+      cancelSignal?.throwIfAborted();
+      asked = true;
       resp = await this.model.ask(serializeState(state), questions as Record<string, Question>, { cancelSignal });
     } catch (err) {
       const timedOut = cancelSignal?.aborted === true;
       const msg = `${err instanceof Error ? err.name : 'Error'}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
       const d: Decision = {
-        ...base, timedOut, action: timedOut ? 'timeout' : 'error', confidence: null, top: [], modelId: null, latencyMs: performance.now() - t0, serverLatencyMs: null,
+        ...base, timedOut, asked, action: timedOut ? 'timeout' : 'error', confidence: null, top: [], modelId: null, latencyMs: performance.now() - t0, serverLatencyMs: null,
         usage: {}, transportOk: false, error: msg, verdict: 'no_effect',
         check: timedOut ? 'the episode wall deadline cancelled the decision; no action ran' : 'the decision call raised; no action ran',
         reason: timedOut ? 'episode wall deadline reached' : msg, lastStepP: null,
@@ -725,20 +734,13 @@ export class PolicyBrain {
       [d.verdict, d.check, d.reason] = ['no_effect', 'no such option; nothing ran', d.error];
     } else {
       const plan = act.meta.plan ?? null;
-      const placing = act.placeRing === true;
-      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now());
-      // Asked before the action but not waited for: the answer describes this moment, and waiting would cost the arm time.
-      const placedBefore = placing ? this.body.stats() : null;
+      // Every verdict reads what the body already sees, so checking never waits for the server on the arm's time.
+      const spots = act.placeRing ? ringSpots(this.body) : [];
+      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now(), spots);
       this.body.setBusy(true);
       let outs: ToolOutcome[];
-      try { outs = await runAction(act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
-      const placedAfter = placing ? this.body.stats() : null;
-      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now());
-      if (placing) {
-        const [was, is] = await Promise.all([placedBefore, placedAfter]);
-        before.tablesPlaced = was && (was.placed.crafting_table ?? 0);
-        after.tablesPlaced = is && (is.placed.crafting_table ?? 0);
-      }
+      try { outs = await runAction(act.placeRing ? { ...act, meta: { ...act.meta, spots } } : act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
+      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now(), spots);
       d.transportOk = outs.every((o) => o.ok);
       const full = outs.map((o) => o.text).join(' | ');
       d.outcome = outs.map((o) => short(o, 160)).join(' | ').slice(0, 400);

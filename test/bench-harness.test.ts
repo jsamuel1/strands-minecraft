@@ -37,8 +37,8 @@ class FakeBody implements Body {
   events: BodyEvent[] = [];
   busy: boolean[] = [];
   budget: EpisodeBudget | null = null;
-  /** What the server says this player crafted and placed. */
-  server: PlayerStats = { crafted: {}, placed: {} };
+  /** What the server says this player crafted. */
+  server: PlayerStats = { crafted: {} };
   /** dig_vein reports success text but the world can be told to give nothing (a "transport ok, no effect" case). */
   digGives = 5;
 
@@ -93,7 +93,7 @@ function obs(body: FakeBody, extra: Partial<Observation> = {}): Observation {
   return { state: body.state(), trees: body.trees, stone: [], coal: [], iron: [], tables: [], furnaces: [], entities: [], drops: 0, standingOn: 'grass_block', events: [], ...extra };
 }
 
-const snap = (o: Partial<Snapshot> = {}): Snapshot => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, food: 20, tablesNear: 0, tablesPlaced: null, hostiles: {}, solid: new Set(), t: 0, ...o });
+const snap = (o: Partial<Snapshot> = {}): Snapshot => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, food: 20, tablesNear: 0, spots: {}, hostiles: {}, solid: new Set(), t: 0, ...o });
 
 // ── verdicts come from the world ─────────────────────────────────────────────
 
@@ -121,9 +121,12 @@ test('verdict: shelter sealed = every plan position solid, whatever fills it; pa
 test('verdict: craft, table, explore, eat, wait and unknown actions', () => {
   assert.equal(checkAction('craft_wooden_pickaxe', {}, snap(), snap({ inv: { wooden_pickaxe: 1 } })).verdict, 'done');
   assert.equal(checkAction('craft_wooden_pickaxe', {}, snap(), snap(), 'Missing materials: 2 sticks').reason, 'Missing materials: 2 sticks');
-  assert.equal(checkAction('place_crafting_table', {}, snap({ tablesPlaced: 0 }), snap({ tablesNear: 1, tablesPlaced: 1 })).verdict, 'done');
-  assert.equal(checkAction('place_crafting_table', {}, snap({ tablesPlaced: 0 }), snap({ tablesNear: 1, tablesPlaced: 0 })).verdict, 'no_effect', 'a table that was already there is not one you placed');
-  assert.equal(checkAction('place_crafting_table', {}, snap({ tablesPlaced: 0 }), snap({ tablesNear: 1 })).verdict, 'unverified', 'no answer from the server is not a failed placement');
+  const placed = (a: string, b: string) => checkAction('place_crafting_table', {}, snap({ spots: { '1,64,0': 'air', '0,64,1': a } }), snap({ tablesNear: 1, spots: { '1,64,0': 'air', '0,64,1': b } })).verdict;
+  assert.equal(placed('air', 'crafting_table'), 'done');
+  assert.equal(placed('crafting_table', 'crafting_table'), 'no_effect', 'a table that was already there is not one you placed');
+  assert.equal(placed('air', 'air'), 'no_effect', 'nor is one that is merely near');
+  assert.equal(placed('unloaded', 'crafting_table'), 'unverified', 'it may have been there before');
+  assert.equal(placed('air', 'unloaded'), 'unverified', 'a spot nobody can see is not a failed placement');
   assert.equal(checkAction('walk_to_table', {}, snap(), snap({ tablesNear: 1 })).verdict, 'done', 'being in reach is what walking there is for');
   assert.equal(checkAction('explore_north', { minMove: 8 }, snap(), snap({ pos: { x: 0, y: 64, z: -5 } })).verdict, 'no_effect');
   assert.equal(checkAction('eat', {}, snap({ food: 10 }), snap({ food: 14 })).verdict, 'done');
@@ -538,8 +541,6 @@ test('wood_tools: only what the server says this player crafted counts', async (
   assert.deepEqual(await check(), [false, 0.5], 'walking up to an existing table is not crafting one');
   b.inv.crafting_table = 1;
   assert.equal((await check())[0], false, 'nor is picking one up');
-  b.server.placed = { crafting_table: 1 };
-  assert.equal((await check())[0], false, 'nor is placing one that was found');
   b.server.crafted.crafting_table = 1;
   b.inv = {};
   assert.deepEqual(await check(), [true, 1], 'made is made, wherever the items are now');

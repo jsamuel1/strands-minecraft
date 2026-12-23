@@ -1,8 +1,8 @@
 /**
  * Did the action actually happen? A post-condition per macro-action, read from
  * the WORLD — ported from v3 (brain/src/mcbrain/verify.py). One check differs:
- * placing a table is judged by the server's count of tables this player placed.
- * v3 counted tables nearby, which also rises when the body walks up to one.
+ * placing a table is judged by the spots it was tried on: one of them must turn
+ * into a table. v3 counted tables nearby, which also rises when the body walks up to one.
  *
  * A tool returning without throwing only means the request was answered. The
  * tools report partial or no effect as ordinary text ("placed 0/25 … FAILED
@@ -32,8 +32,8 @@ export interface Snapshot {
   pos: Vec;
   food: number;
   tablesNear: number;
-  /** Crafting tables this player has placed, by the server's count. null = not asked, or no answer. */
-  tablesPlaced: number | null;
+  /** Block names at the spots a placement tries, by position. Empty for other actions. */
+  spots: Record<string, string>;
   /** hostile name → nearest distance */
   hostiles: Record<string, number>;
   /** Plan positions that are solid: the shelter's world truth. Keys "x,y,z". */
@@ -43,7 +43,7 @@ export interface Snapshot {
 
 const key = (p: Vec) => `${p.x},${p.y},${p.z}`;
 
-export async function takeSnapshot(body: Body, hostile: readonly string[], plan: Vec[] | null, t: number): Promise<Snapshot> {
+export async function takeSnapshot(body: Body, hostile: readonly string[], plan: Vec[] | null, t: number, spots: Vec[] = []): Promise<Snapshot> {
   const s = body.state();
   const tables = await body.call('find_blocks', { name: 'crafting_table', maxDistance: 4, count: 4 });
   const around = await body.call('look_around', { radius: 24 });
@@ -60,7 +60,7 @@ export async function takeSnapshot(body: Body, hostile: readonly string[], plan:
     pos: s.pos ?? { x: 0, y: 0, z: 0 },
     food: Number(s.food ?? 0),
     tablesNear: Array.isArray(tables.data) ? tables.data.length : 0,
-    tablesPlaced: null,
+    spots: Object.fromEntries(body.blocks(spots).map((b) => [key(b), b.name])),
     hostiles: near,
     solid,
     t,
@@ -99,6 +99,8 @@ export interface ActionMeta {
   minMove?: number;
   item?: string;
   plan?: Vec[];
+  /** Where a placement may put its block. */
+  spots?: Vec[];
 }
 
 export function shelterVerdict(meta: ActionMeta, a: Snapshot, b: Snapshot, outcome: string, sPerBlock: number | null): Verdict {
@@ -125,9 +127,12 @@ export function checkAction(action: string, meta: ActionMeta, a: Snapshot, b: Sn
     return v(yes(n > 0), `bag ${item} ${a.inv[item] ?? 0}→${b.inv[item] ?? 0}`, n > 0 ? '' : why || `no ${item} appeared`);
   }
   if (action === 'place_crafting_table') {
-    if (a.tablesPlaced === null || b.tablesPlaced === null) return v('unverified', 'the server did not answer how many tables you placed', why);
-    const ok = b.tablesPlaced > a.tablesPlaced;
-    return v(yes(ok), `crafting tables you placed ${a.tablesPlaced}→${b.tablesPlaced}`, ok ? '' : why || 'no table was placed');
+    const isTable = (s: Snapshot, k: string) => s.spots[k] === 'crafting_table';
+    const spots = Object.keys(b.spots);
+    const unseen = spots.some((k) => (a.spots[k] ?? 'unloaded') === 'unloaded' || b.spots[k] === 'unloaded');
+    const ok = spots.some((k) => isTable(b, k) && !isTable(a, k) && (a.spots[k] ?? 'unloaded') !== 'unloaded');
+    if (!ok && (unseen || !spots.length)) return v('unverified', 'the spots next to you were not loaded', why);
+    return v(yes(ok), `crafting table on a spot next to you that had none: ${ok ? 'yes' : 'no'}`, ok ? '' : why || 'no table was placed');
   }
   if (action === 'walk_to_table') {
     const ok = b.tablesNear > 0;
