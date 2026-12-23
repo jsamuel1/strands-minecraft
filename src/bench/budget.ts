@@ -15,8 +15,8 @@
  *     history. Bounded on every request. Fixed interface text is not state: the
  *     question wording (policy), system prompt and tool specs (agent).
  *   - wall seconds: `task.maxWallS`. The loops stop at it, no model request
- *     (first try or retry) and no acting call starts after it, and no acting
- *     call is waited for past it.
+ *     (first try or retry) and no tool call of an arm starts after it, and no
+ *     acting call is waited for past it.
  */
 import { Message, TextBlock, ToolResultBlock, type Model, type StreamOptions, type Tool, type ToolContext, type ToolStreamGenerator } from '@strands-agents/sdk';
 import { UNCAPPED_STEPS, type Task } from './tasks.js';
@@ -80,10 +80,15 @@ export class EpisodeBudget {
 
   expired(): boolean { return this.signal?.aborted === true || this.late(); }
 
-  /** Charge one tool call before it runs. False = over the cap or past the deadline: do not run it. */
+  /**
+   * Ask to start one tool call, and charge it unless it is read-only. False = past
+   * the deadline or over the cap: do not run it. A read is free but not timeless:
+   * one that starts late would make a step of a turn that did nothing in time.
+   */
   tryAction(tool: string): boolean {
-    if (READ_ONLY_TOOLS.has(tool)) return true;
-    if (this.expired()) { this.refused += 1; return false; }
+    const free = READ_ONLY_TOOLS.has(tool);
+    if (this.expired()) { if (!free) this.refused += 1; return false; }
+    if (free) return true;
     if (this.limits.actions !== null && this.actions >= this.limits.actions) { this.refused += 1; return false; }
     this.actions += 1;
     return true;
@@ -138,8 +143,10 @@ async function untilDeadline<R>(work: Promise<R>, signal: AbortSignal | null | u
 const abandoned = (tool: string) => `The episode time ran out while '${tool}' was running; its result is unknown.`;
 
 /**
- * Charge every acting call at dispatch, on both SDK execution paths (`stream`
- * and `invoke`), and stop waiting for it at the episode deadline.
+ * The tools as an arm gets them: every call asks the budget as it is dispatched,
+ * on both SDK execution paths (`stream` and `invoke`), with nothing awaited between
+ * the answer and the tool. SDK hooks are too early for this: middleware runs after
+ * them. An acting call is not waited for past the episode deadline.
  */
 export function budgetTools<T extends Tool>(tools: T[], current: () => EpisodeBudget | null): T[] {
   return tools.map((t) => new Proxy(t, {

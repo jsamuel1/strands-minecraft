@@ -201,7 +201,7 @@ both with units that mean the same thing for a policy arm and an agent arm:
 | actions | one call to a tool that is not read-only | 4 × v3's step number (logs16 80 · wood_tools 96 · cobble8 128 · iron1 192 · night none) | tool dispatch: a call over the cap is refused and does not run, even when one turn requests several |
 | model calls | one answered model request | the same number as actions | before each request |
 | state | characters of world state and history in one request, options included, measured with `pyJson` | 7,500 (`BENCH_STATE_CHARS`) | before each request |
-| wall clock | seconds of loop time | v3's wall cap | before each step, as each model request goes out (retries included), during it, and at tool dispatch: after the deadline no request is sent and no acting call starts, and one still running is not waited for |
+| wall clock | seconds of loop time | v3's wall cap | before each step, as each model request goes out (retries included), during it, and at tool dispatch: after the deadline no request is sent and no tool call of an arm starts, read-only ones included, and an acting call still running is not waited for |
 
 - **Why 4 ×.** It is the ceiling v3's agent arm already had (four model calls per
   step). Policy arms are raised to it. They can now make more decisions than in
@@ -219,8 +219,10 @@ both with units that mean the same thing for a policy arm and an agent arm:
   or the system prompt and tool specs.
 - **Unit.** `pyJson` characters, v3's unit, not bytes on the wire. The state is
   sent indented, so the request body is somewhat longer than the count.
-- **At the deadline.** Every check before a request or an acting call reads the clock as
+- **At the deadline.** Every check before a request or a tool call reads the clock as
   well as the abort signal, because a busy process can fire the signal's timer late.
+  A tool call is checked as the tool starts, after all SDK hooks and middleware. The
+  harness's own reads are not checked: the verdict may need the world after the deadline.
   The body's tools cannot be cancelled. One left running may
   still change the world until the body disconnects moments later. Nothing after
   the deadline is scored as a success.

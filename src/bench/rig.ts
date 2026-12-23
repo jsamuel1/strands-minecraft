@@ -91,7 +91,10 @@ export function applyStatistics(stats: PlayerStats, packet: unknown, itemName: (
 type StatsClient = { on(event: 'statistics', fn: (p: unknown) => void): void; write(name: string, data: object): void };
 
 export class Rig implements Body {
+  /** What an arm is given: every call is checked against the episode budget as it starts. */
   readonly tools: MountedTool[];
+  /** The same counted tools without that check, for the harness's own reads. */
+  private readonly unbudgeted: MountedTool[];
   readonly counters = { toolCalls: 0, toolErrors: 0, deaths: 0, reconnects: 0 };
   readonly toolCounts: Record<string, number> = {};
   private events: BodyEvent[] = [];
@@ -110,7 +113,8 @@ export class Rig implements Body {
     const base = allTools(bot).filter((t) => t.toolSpec.name !== 'capture_view');
     const guarded = guardTools(base, { epoch: body.epoch, detail: () => `The body was ${bot.username} at the time of the drop.` });
     // Budget outermost: a refused call never reaches the counters or the body.
-    this.tools = budgetTools(countingTools(guarded, this.counters, this.toolCounts), () => this.budget);
+    this.unbudgeted = countingTools(guarded, this.counters, this.toolCounts);
+    this.tools = budgetTools(this.unbudgeted, () => this.budget);
     body.onEachBot((b) => {
       // A new connection never answers the old one's requests.
       for (const answered of this.statsAsked.splice(0)) answered(null);
@@ -152,11 +156,12 @@ export class Rig implements Body {
   setBudget(b: EpisodeBudget) { this.budget = b; }
 
   async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
-    const t = this.tools.find((x) => x.toolSpec.name === tool);
+    // A read here is the harness looking, never a model's tool call. It stays possible after the deadline: the final verdict needs it.
+    const reading = READ_ONLY_TOOLS.has(tool);
+    const t = (reading ? this.unbudgeted : this.tools).find((x) => x.toolSpec.name === tool);
     if (!t) return { ok: false, text: `No tool named '${tool}' on this body.`, data: null };
     this.inFlight += 1;
-    // Reading the world stays possible after the deadline: the final verdict needs it.
-    const budget = READ_ONLY_TOOLS.has(tool) ? null : this.budget;
+    const budget = reading ? null : this.budget;
     const charged = budget?.actions;
     try {
       return toOutcome(await executeDirectTool(t, args, { cancelSignal: budget?.signal ?? undefined }));

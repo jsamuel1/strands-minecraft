@@ -6,14 +6,14 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  Agent, AfterToolCallEvent, AfterToolsEvent, BeforeModelCallEvent, BeforeToolsEvent, DefaultModelRetryStrategy, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
+  Agent, AfterToolCallEvent, AfterToolsEvent, BeforeModelCallEvent, BeforeToolsEvent, DefaultModelRetryStrategy, ExecuteToolStage, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
   DecisionModel, type DecisionCallOptions, type DecisionInput, type DecisionResult, type ModelStreamEvent, type Question, type StreamOptions,
 } from '@strands-agents/sdk';
 import { FakeWorld, fakeBot } from './fake-bot.js';
 import { budgetTools, budgetedModel, EpisodeBudget, fitMessages, limitsFor, messageChars, pyJson, READ_ONLY_TOOLS, stateCharsCap } from '../src/bench/budget.js';
 import { GoalWatch } from '../src/bench/goal.js';
 import { buildAgent, runAgent, runPolicy } from '../src/bench/loops.js';
-import { applyStatistics, Rig, type MountedTool } from '../src/bench/rig.js';
+import { applyStatistics, countingTools, Rig, type MountedTool } from '../src/bench/rig.js';
 import { decisionState, INSTRUCTION, PolicyBrain, PROFILES, sleep, type Observation } from '../src/bench/policy.js';
 import { SelfHostedDecisionModel } from '../src/bench/decider.js';
 import type { Body } from '../src/bench/body.js';
@@ -356,13 +356,16 @@ for (const by of ['signal', 'clock'] as const) {
   });
 
   // 0.25 of a step is one model call: the turn then ends at that limit instead of being cancelled.
-  for (const maxSteps of [20, 0.25]) for (const name of ['stop_moving', 'get_status']) {
-    test(`agent: ${name} stopped by the ${by} before it starts is an answered call, not a step (${maxSteps * 4} calls allowed)`, async () => {
+  // Middleware is the last thing the SDK runs before the tool itself, after every hook.
+  for (const maxSteps of [20, 0.25]) for (const name of ['stop_moving', 'get_status']) for (const where of ['before the tool hooks', 'after the tool hooks']) {
+    test(`agent: ${name} stopped by the ${by} ${where} is an answered call, not a step (${maxSteps * 4} calls allowed)`, async () => {
       const rig = rigWith();
       const c = new AbortController();
       const clock = { t: 0, now() { return this.t; } };
       const agent = buildAgent(new ToolCaller([[name]], () => { clock.t = 1.999; return undefined; }), rig.tools, 'test');
-      agent.addHook(BeforeToolsEvent, () => { if (by === 'signal') c.abort(); else clock.t = 2.001; });
+      const expire = () => { if (by === 'signal') c.abort(); else clock.t = 2.001; };
+      if (where === 'before the tool hooks') agent.addHook(BeforeToolsEvent, expire);
+      else agent.addMiddleware(ExecuteToolStage.Input, async (ctx) => { expire(); return ctx; });
       const ep = episode('agent');
       await runAgent(ep, agent, { ...capped('logs16', 2), maxSteps }, rig, clock, { timeoutSignal: () => c.signal });
       assert.deepEqual(rig.toolCounts, {});
@@ -370,6 +373,45 @@ for (const by of ['signal', 'clock'] as const) {
     });
   }
 }
+
+for (const by of ['signal', 'clock'] as const) for (const path of ['stream', 'invoke'] as const) for (const name of ['act', 'get_status']) {
+  test(`budgetTools: ${name} by ${path} starts before the ${by} deadline or not at all`, async () => {
+    const c = new AbortController();
+    let late = false;
+    const expire = () => { if (by === 'signal') c.abort(); else late = true; };
+    const budget = new EpisodeBudget({ actions: null, modelCalls: null, stateChars: 7500, wallS: 1 });
+    budget.bindDeadline(c.signal, () => late);
+    const counters = { toolCalls: 0, toolErrors: 0 };
+    let ran = 0;
+    // The time runs out while the first call is running.
+    const [t] = budgetTools(countingTools([tool(name, () => { ran += 1; expire(); return 'done'; })], counters, {}), () => budget);
+    const call = async () => {
+      if (path === 'invoke') return String(await t.invoke!({}));
+      const r = await t.stream({ toolUse: { name, toolUseId: 'a', input: {} } } as never).next();
+      return JSON.stringify(r.value);
+    };
+    await call().catch(() => undefined);
+    assert.deepEqual([ran, counters.toolCalls], [1, 1], 'a call that started counts');
+    assert.match(await call().catch(String), /time is over: .* was not run/);
+    assert.deepEqual([ran, counters.toolCalls], [1, 1], 'a late call neither runs nor counts');
+    assert.deepEqual([budget.actions, budget.refused], name === 'act' ? [1, 1] : [0, 0]);
+  });
+}
+
+test('rig: after the deadline a model cannot read the world with its tools, but the harness can', async () => {
+  const rig = rigWith();
+  const budget = new EpisodeBudget(limitsFor(TASKS.logs16));
+  budget.bindDeadline(AbortSignal.abort(), () => true);
+  rig.setBudget(budget);
+  for (const name of READ_ONLY_TOOLS) {
+    const t = rig.tools.find((x) => x.toolSpec.name === name)!;
+    const r = await t.stream({ toolUse: { name, toolUseId: 'a', input: {} } } as never).next();
+    assert.match(JSON.stringify(r.value), /was not run/, name);
+  }
+  assert.deepEqual(rig.toolCounts, {});
+  assert.match((await rig.call('find_blocks', { name: 'stone', maxDistance: 4, count: 1 })).text, /No 'stone' found/);
+  assert.deepEqual(rig.toolCounts, { find_blocks: 1 });
+});
 
 test('agent: a turn interrupted after a read-only tool ran is still a step', async () => {
   const rig = rigWith();
