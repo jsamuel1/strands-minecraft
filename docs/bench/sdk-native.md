@@ -201,7 +201,7 @@ both with units that mean the same thing for a policy arm and an agent arm:
 | actions | one call to a tool that is not read-only | 4 × v3's step number (logs16 80 · wood_tools 96 · cobble8 128 · iron1 192 · night none) | tool dispatch: a call over the cap is refused and does not run, even when one turn requests several |
 | model calls | one answered model request | the same number as actions | before each request |
 | state | characters of world state and history in one request, options included, measured with `pyJson` | 7,500 (`BENCH_STATE_CHARS`) | before each request |
-| wall clock | seconds of loop time | v3's wall cap | before each step, during each model call, and at tool dispatch: after the deadline no acting call starts, and one still running is not waited for |
+| wall clock | seconds of loop time | v3's wall cap | before each step, as each model request goes out (retries included), during it, and at tool dispatch: after the deadline no request is sent and no acting call starts, and one still running is not waited for |
 
 - **Why 4 ×.** It is the ceiling v3's agent arm already had (four model calls per
   step). Policy arms are raised to it. They can now make more decisions than in
@@ -219,7 +219,9 @@ both with units that mean the same thing for a policy arm and an agent arm:
   or the system prompt and tool specs.
 - **Unit.** `pyJson` characters, v3's unit, not bytes on the wire. The state is
   sent indented, so the request body is somewhat longer than the count.
-- **At the deadline.** The body's tools cannot be cancelled. One left running may
+- **At the deadline.** Every check before a request or an acting call reads the clock as
+  well as the abort signal, because a busy process can fire the signal's timer late.
+  The body's tools cannot be cancelled. One left running may
   still change the world until the body disconnects moments later. Nothing after
   the deadline is scored as a success.
 - **What still differs.** The harness looks around for a policy arm before each
@@ -243,8 +245,12 @@ that the goal was already met).
   `decide_s` their sum, and `latency_p50_ms` / `latency_p95_ms` are taken over all
   of them. A cancelled or failed request is therefore in the percentiles with the
   time it took to end, which is not the time an answer would have taken.
-- A request cancelled before it was sent is in none of them. Each SDK throttle
+- A request cancelled or out of time before it was sent is in none of them. Each SDK throttle
   retry is a request of its own; the pause before it is not counted.
+- A request its provider failed counts in `provider_errors`, and in `throttles` if it was
+  a throttle, for both arms. That is settled when the request ends: a deadline during
+  the pause before a retry does not remove it. A request the episode cancelled while it
+  was in flight is not a provider error.
 - The model-call budget is separate: it charges answered requests only, so
   `model_calls` can be higher than what was charged.
 - `server_latency_p50_ms` is what a self-hosted decider reports with its answers, so

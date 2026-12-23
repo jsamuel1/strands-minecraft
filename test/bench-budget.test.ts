@@ -6,7 +6,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  Agent, BeforeModelCallEvent, DefaultModelRetryStrategy, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
+  Agent, AfterToolsEvent, BeforeModelCallEvent, DefaultModelRetryStrategy, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
   DecisionModel, type DecisionCallOptions, type DecisionInput, type DecisionResult, type ModelStreamEvent, type Question, type StreamOptions,
 } from '@strands-agents/sdk';
 import { FakeWorld, fakeBot } from './fake-bot.js';
@@ -602,9 +602,11 @@ for (const kind of ['policy', 'agent'] as const) {
     });
   }
 
-  test(`${kind}: a request cancelled before it is sent is not a call`, async () => {
+  for (const by of ['signal', 'clock'] as const) test(`${kind}: a request is not sent, and is not a call, once the ${by} says the time is over`, async () => {
     const deadline = new AbortController();
-    const cancel = () => deadline.abort(new DOMException('timeout', 'TimeoutError'));
+    const clock = { t: 0, now() { return this.t; } };
+    // 'clock': the time is up, but the signal's timer has not fired.
+    const cancel = () => { if (by === 'signal') deadline.abort(new DOMException('timeout', 'TimeoutError')); else clock.t = one.maxWallS + 0.001; };
     let sent = 0;
     const ep = episode(kind);
     const rig = rigWith();
@@ -612,16 +614,57 @@ for (const kind of ['policy', 'agent'] as const) {
     if (kind === 'policy') {
       const call = rig.call.bind(rig);
       rig.call = async (name, args) => { cancel(); return call(name, args); }; // while it looks around
-      await runPolicy(ep, new Answers(() => { sent += 1; }), PROFILES.decider, one, rig, still, { wait: async () => {}, timeoutSignal });
+      await runPolicy(ep, new Answers(() => { sent += 1; }), PROFILES.decider, one, rig, clock, { wait: async () => {}, timeoutSignal });
     } else {
       const agent = buildAgent(new ToolCaller([], () => { sent += 1; return undefined; }), [], 'test');
       agent.addHook(BeforeModelCallEvent, cancel);
-      await runAgent(ep, agent, one, rig, still, { timeoutSignal });
+      await runAgent(ep, agent, one, rig, clock, { timeoutSignal });
     }
     assert.deepEqual([sent, ep.model_calls, ep.call_latencies_ms, ep.decide_s, ep.latency_p95_ms], [0, 0, [], 0, null]);
-    assert.deepEqual([ep.provider_errors, ep.budget_hit], [{}, 'wall']);
+    assert.deepEqual([ep.provider_errors, ep.error_samples, ep.budget_hit], [{}, {}, 'wall']);
+    assert.deepEqual([ep.steps, ep.state_chars_max, ep.error], [0, 0, null]);
+  });
+
+  test(`${kind}: a throttle is counted even if the deadline comes before a retry could`, async () => {
+    const deadline = new AbortController();
+    const throttle = () => new ModelThrottledError('slow down');
+    const ep = episode(kind);
+    const timeoutSignal = () => deadline.signal;
+    if (kind === 'policy') await runPolicy(ep, new Answers(() => { throw throttle(); }), PROFILES.decider, one, rigWith(), still, { wait: async () => {}, timeoutSignal });
+    else {
+      // The deadline arrives while the SDK waits to try again.
+      const retryStrategy = new DefaultModelRetryStrategy({ backoff: { nextDelay: () => { setTimeout(() => deadline.abort(), 5); return 60_000; } } });
+      await runAgent(ep, new Agent({ model: new ToolCaller([], throttle), printer: false, retryStrategy }), one, rigWith(), still, { timeoutSignal });
+    }
+    assert.deepEqual([ep.model_calls, ep.provider_errors, ep.throttles], [1, { ModelThrottledError: 1 }, 1]);
+    assert.equal(ep.steps, 0);
+    assert.match(ep.error_samples.ModelThrottledError, /slow down/);
+    // What ended the episode differs: a policy arm has no retry, so its first failure is final.
+    assert.equal(ep.budget_hit, kind === 'policy' ? null : 'wall');
   });
 }
+
+test('agent: a retry is not sent once the clock is past the deadline, though the signal has not fired', async () => {
+  const clock = { t: 0, now() { return this.t; } };
+  const model = new ToolCaller([], () => new ModelThrottledError('slow down'));
+  const retryStrategy = new DefaultModelRetryStrategy({ backoff: { nextDelay: () => { clock.t = one.maxWallS; return 0; } } });
+  const ep = episode('agent');
+  await runAgent(ep, new Agent({ model, printer: false, retryStrategy }), one, rigWith(), clock, { timeoutSignal: never });
+  assert.equal(model.requests.length, 1);
+  assert.deepEqual([ep.model_calls, ep.throttles, ep.provider_errors, ep.steps, ep.budget_hit], [1, 1, { ModelThrottledError: 1 }, 0, 'wall']);
+});
+
+test('agent: a turn whose tool uses up the time keeps its step and sends nothing more', async () => {
+  const clock = { t: 0, now() { return this.t; } };
+  const rig = rigWith();
+  const model = new ToolCaller([['stop_moving']]);
+  const ep = episode('agent');
+  const agent = buildAgent(model, rig.tools, 'test');
+  agent.addHook(AfterToolsEvent, () => { clock.t = TASKS.logs16.maxWallS; });
+  await runAgent(ep, agent, TASKS.logs16, rig, clock, { timeoutSignal: never });
+  assert.equal(model.requests.length, 1);
+  assert.deepEqual([ep.model_calls, ep.actions_used, ep.steps, ep.provider_errors, ep.budget_hit], [1, 1, 1, {}, 'wall']);
+});
 
 test('agent: the pause before an SDK throttle retry is not model time', async (t) => {
   let ms = 0;

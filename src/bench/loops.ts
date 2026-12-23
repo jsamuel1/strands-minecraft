@@ -115,6 +115,11 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
  * A request is timed from where it goes out to where its stream ends, so the
  * SDK's pause before a throttle retry is not in it. A stream cancelled between two
  * events is simply dropped and never ends; the SDK's After hook closes that one.
+ *
+ * The SDK decides whether an attempt failed or was cancelled at the moment it
+ * ends, and says so in the error's type. The hook may run much later, after the
+ * pause before a retry, so it must not look at the cancel signal itself: a
+ * deadline during that pause does not undo the failure that caused it.
  */
 function instrumentAgent(ep: Episode, agent: Agent, budget: EpisodeBudget): number[] {
   const sentMs: number[] = [];
@@ -124,12 +129,10 @@ function instrumentAgent(ep: Episode, agent: Agent, budget: EpisodeBudget): numb
     let open = true;
     end = () => { if (open) sentMs.push(performance.now() - sentAt); open = false; };
     return end;
-  });
+  }, () => agent.cancel()); // out of time: end the turn as the deadline signal would, had its timer fired
   agent.addHook(AfterModelCallEvent, (e) => {
     end();
-    // External episode cancellation passes through this hook as an error event,
-    // but it is not a provider failure.
-    if (e.error && !e.agent.cancelSignal.aborted) recordProviderError(ep, e.error.name || 'Error', e.error.message);
+    if (e.error && e.error.name !== 'CancelledError') recordProviderError(ep, e.error.name || 'Error', e.error.message);
   });
   return sentMs;
 }

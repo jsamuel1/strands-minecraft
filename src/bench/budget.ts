@@ -14,8 +14,9 @@
  *     descriptions carry positions, counts and distances. Agent: the message
  *     history. Bounded on every request. Fixed interface text is not state: the
  *     question wording (policy), system prompt and tool specs (agent).
- *   - wall seconds: `task.maxWallS`. The loops stop at it, and no acting call
- *     starts after it or is waited for past it.
+ *   - wall seconds: `task.maxWallS`. The loops stop at it, no model request
+ *     (first try or retry) and no acting call starts after it, and no acting
+ *     call is waited for past it.
  */
 import { Message, TextBlock, ToolResultBlock, type Model, type StreamOptions, type Tool, type ToolContext, type ToolStreamGenerator } from '@strands-agents/sdk';
 import { UNCAPPED_STEPS, type Task } from './tasks.js';
@@ -254,15 +255,23 @@ export function fitMessages(messages: Message[], cap: number): Message[] {
   return fitted;
 }
 
-/** The agent's model with the shared state cap on every request and every answer charged. `onSend` runs as each request goes out; what it returns runs when the request ends. */
-export function budgetedModel(model: Model, budget: EpisodeBudget, onSend: () => () => void = () => () => {}): Model {
+/**
+ * The agent's model with the shared state cap on every request, every answer
+ * charged, and nothing sent after the deadline. The SDK calls `stream` once per
+ * attempt, so retries are checked too. `onSend` runs as each request goes out;
+ * what it returns runs when the request ends. `onLate` runs when one is refused.
+ */
+export function budgetedModel(model: Model, budget: EpisodeBudget, onSend: () => () => void = () => () => {}, onLate: () => void = () => {}): Model {
   return new Proxy(model, {
     get(obj, prop) {
       if (prop === 'stream') {
         return async function* (messages: Message[], options?: StreamOptions) {
           const fitted = fitMessages(messages, budget.limits.stateChars);
-          budget.checkState(messageChars(fitted));
-          options?.cancelSignal?.throwIfAborted(); // cancelled before it was sent: not a call, as for a policy arm
+          const chars = messageChars(fitted);
+          // Checked last, with no work between here and the request. Not sent: not a call, as for a policy arm.
+          options?.cancelSignal?.throwIfAborted();
+          if (budget.expired()) { onLate(); throw new Error('The episode time is over: the model was not called.'); }
+          budget.checkState(chars);
           const ended = onSend();
           try { yield* obj.stream(fitted, options); } finally { ended(); }
           budget.modelCalls += 1;

@@ -1,6 +1,6 @@
 {
   "generated_by": "scripts/site-numbers.mjs",
-  "commit": "8f5f91f",
+  "commit": "f328cd1",
   "version": "0.1.0",
   "node": ">=22",
   "license": "MIT",
@@ -260,8 +260,8 @@
     "write_sign": "src/tools/world.ts:358"
   },
   "testFiles": 92,
-  "testCases": 954,
-  "loc": 24539,
+  "testCases": 956,
+  "loc": 24552,
   "srcFiles": 73,
   "rails": 7,
   "routes": [

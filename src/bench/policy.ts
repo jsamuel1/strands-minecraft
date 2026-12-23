@@ -637,7 +637,7 @@ export interface Decision {
   probabilitySum: number | null;
   /** True when the step was cancelled before an action could run. `error` is null if the model had answered. */
   timedOut: boolean;
-  /** False when the step was cancelled before the request was sent. */
+  /** False when the time ran out, or the step was cancelled, before the request was sent. */
   asked: boolean;
   request: { state: Record<string, unknown>; options: Record<string, string> };
 }
@@ -679,20 +679,21 @@ export class PolicyBrain {
     const n = this.decisions.length + 1;
     const stateChars = pyJson(state).length;
     const base = { step: n, options: acts.length, stateChars, optionChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false, asked: true } as const;
+    const payload = serializeState(state);
     const t0 = performance.now();
     let resp;
-    let asked = false;
+    // Checked last, with no work between here and the request: looking around may have used up the time.
+    const asked = !deadline.expired();
     try {
-      cancelSignal?.throwIfAborted();
-      asked = true;
-      resp = await this.model.ask(serializeState(state), questions as Record<string, Question>, { cancelSignal });
+      if (!asked) throw new Error('The episode time is over: the model was not called.');
+      resp = await this.model.ask(payload, questions as Record<string, Question>, { cancelSignal });
     } catch (err) {
-      const timedOut = cancelSignal?.aborted === true;
+      const timedOut = !asked || cancelSignal?.aborted === true;
       const msg = `${err instanceof Error ? err.name : 'Error'}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
       const d: Decision = {
         ...base, timedOut, asked, action: timedOut ? 'timeout' : 'error', confidence: null, top: [], modelId: null, latencyMs: performance.now() - t0, serverLatencyMs: null,
         usage: {}, transportOk: false, error: msg, verdict: 'no_effect',
-        check: timedOut ? 'the episode wall deadline cancelled the decision; no action ran' : 'the decision call raised; no action ran',
+        check: !asked ? 'the episode wall deadline passed before the model was asked; no action ran' : timedOut ? 'the episode wall deadline cancelled the decision; no action ran' : 'the decision call raised; no action ran',
         reason: timedOut ? 'episode wall deadline reached' : msg, lastStepP: null,
       };
       this.decisions.push(d);
