@@ -726,11 +726,19 @@ export class PolicyBrain {
     } else {
       const plan = act.meta.plan ?? null;
       const placing = act.placeRing === true;
-      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now(), placing);
+      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now());
+      // Asked before the action but not waited for: the answer describes this moment, and waiting would cost the arm time.
+      const placedBefore = placing ? this.body.stats() : null;
       this.body.setBusy(true);
       let outs: ToolOutcome[];
       try { outs = await runAction(act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
-      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now(), placing);
+      const placedAfter = placing ? this.body.stats() : null;
+      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now());
+      if (placing) {
+        const [was, is] = await Promise.all([placedBefore, placedAfter]);
+        before.tablesPlaced = was && (was.placed.crafting_table ?? 0);
+        after.tablesPlaced = is && (is.placed.crafting_table ?? 0);
+      }
       d.transportOk = outs.every((o) => o.ok);
       const full = outs.map((o) => o.text).join(' | ');
       d.outcome = outs.map((o) => short(o, 160)).join(' | ').slice(0, 400);

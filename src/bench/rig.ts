@@ -90,7 +90,7 @@ export function applyStatistics(stats: PlayerStats, packet: unknown, itemName: (
   }
 }
 
-type StatsClient = { on(event: 'statistics', fn: (p: unknown) => void): void; once(event: 'statistics', fn: () => void): void; removeListener(event: 'statistics', fn: () => void): void; write(name: string, data: object): void };
+type StatsClient = { on(event: 'statistics', fn: (p: unknown) => void): void; write(name: string, data: object): void };
 
 export class Rig implements Body {
   readonly tools: MountedTool[];
@@ -102,6 +102,7 @@ export class Rig implements Body {
   private inFlight = 0;
   private budget: EpisodeBudget | null = null;
   private readonly playerStats: PlayerStats = { crafted: {}, placed: {} };
+  private statsAsked: Array<(s: PlayerStats | null) => void> = [];
   sentinel: SentinelHandle | null = null;
   reflexes: ReflexHandle | null = null;
 
@@ -113,7 +114,12 @@ export class Rig implements Body {
     // Budget outermost: a refused call never reaches the counters or the body.
     this.tools = budgetTools(countingTools(guarded, this.counters, this.toolCounts), () => this.budget);
     body.onEachBot((b) => {
-      (b as { _client?: StatsClient })._client?.on('statistics', (p) => applyStatistics(this.playerStats, p, (id) => b.registry.items[id]?.name));
+      // A new connection never answers the old one's requests.
+      for (const answered of this.statsAsked.splice(0)) answered(null);
+      (b as { _client?: StatsClient })._client?.on('statistics', (p) => {
+        applyStatistics(this.playerStats, p, (id) => b.registry.items[id]?.name);
+        this.statsAsked.shift()?.({ crafted: { ...this.playerStats.crafted }, placed: { ...this.playerStats.placed } });
+      });
     });
     if (opts.rails === false) return;
     const note = (text: string) => this.push('note', text);
@@ -158,17 +164,16 @@ export class Rig implements Body {
     } catch (err) { return errorOutcome(err); } finally { this.inFlight -= 1; }
   }
 
-  async stats(timeoutMs = 3_000): Promise<PlayerStats> {
+  stats(timeoutMs = 3_000): Promise<PlayerStats | null> {
     const client = (this.body.bot as { _client?: StatsClient })._client;
-    if (client) {
-      await new Promise<void>((resolve) => {
-        const done = () => { clearTimeout(timer); client.removeListener('statistics', done); resolve(); };
-        const timer = setTimeout(done, timeoutMs);
-        client.once('statistics', done);
-        try { client.write('client_command', { actionId: 1 }); } catch { done(); }
-      });
-    }
-    return { crafted: { ...this.playerStats.crafted }, placed: { ...this.playerStats.placed } };
+    if (!client) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), timeoutMs);
+      const answered = (s: PlayerStats | null) => { clearTimeout(timer); resolve(s); };
+      try { client.write('client_command', { actionId: 1 }); } catch { answered(null); return; }
+      // Answers come in request order. A timed-out request keeps its place, so a late answer is never taken for the next one's.
+      this.statsAsked.push(answered);
+    });
   }
 
   blocks(positions: Vec[]) { return probeBlocks(this.body.bot, positions); }

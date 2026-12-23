@@ -54,8 +54,11 @@ export interface BodySnapshot {
 export interface Body {
   state(): BodySnapshot;
   call(tool: string, args?: Record<string, unknown>): Promise<ToolOutcome>;
-  /** Ask the server for the player's statistics (NOT a tool; no arm sees it). Unanswered = the last known values. */
-  stats(): Promise<PlayerStats>;
+  /**
+   * Ask the server for the player's statistics (NOT a tool; no arm sees it). The
+   * answer describes the world as of this call, not of its arrival. null = no answer.
+   */
+  stats(): Promise<PlayerStats | null>;
   /** World-truth probe (NOT a tool; no arm sees it): what occupies each position. */
   blocks(positions: Vec[]): Array<Vec & { name: string; solid: boolean }>;
   /** Body events since the last drain (notes, reflexes, revive, death). */

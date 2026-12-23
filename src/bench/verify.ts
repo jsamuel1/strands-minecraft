@@ -32,8 +32,8 @@ export interface Snapshot {
   pos: Vec;
   food: number;
   tablesNear: number;
-  /** Crafting tables this player has placed, by the server's count. Read only for `place_crafting_table`. */
-  tablesPlaced: number;
+  /** Crafting tables this player has placed, by the server's count. null = not asked, or no answer. */
+  tablesPlaced: number | null;
   /** hostile name → nearest distance */
   hostiles: Record<string, number>;
   /** Plan positions that are solid: the shelter's world truth. Keys "x,y,z". */
@@ -43,7 +43,7 @@ export interface Snapshot {
 
 const key = (p: Vec) => `${p.x},${p.y},${p.z}`;
 
-export async function takeSnapshot(body: Body, hostile: readonly string[], plan: Vec[] | null, t: number, withPlaced = false): Promise<Snapshot> {
+export async function takeSnapshot(body: Body, hostile: readonly string[], plan: Vec[] | null, t: number): Promise<Snapshot> {
   const s = body.state();
   const tables = await body.call('find_blocks', { name: 'crafting_table', maxDistance: 4, count: 4 });
   const around = await body.call('look_around', { radius: 24 });
@@ -60,7 +60,7 @@ export async function takeSnapshot(body: Body, hostile: readonly string[], plan:
     pos: s.pos ?? { x: 0, y: 0, z: 0 },
     food: Number(s.food ?? 0),
     tablesNear: Array.isArray(tables.data) ? tables.data.length : 0,
-    tablesPlaced: withPlaced ? (await body.stats()).placed.crafting_table ?? 0 : 0,
+    tablesPlaced: null,
     hostiles: near,
     solid,
     t,
@@ -125,6 +125,7 @@ export function checkAction(action: string, meta: ActionMeta, a: Snapshot, b: Sn
     return v(yes(n > 0), `bag ${item} ${a.inv[item] ?? 0}→${b.inv[item] ?? 0}`, n > 0 ? '' : why || `no ${item} appeared`);
   }
   if (action === 'place_crafting_table') {
+    if (a.tablesPlaced === null || b.tablesPlaced === null) return v('unverified', 'the server did not answer how many tables you placed', why);
     const ok = b.tablesPlaced > a.tablesPlaced;
     return v(yes(ok), `crafting tables you placed ${a.tablesPlaced}→${b.tablesPlaced}`, ok ? '' : why || 'no table was placed');
   }

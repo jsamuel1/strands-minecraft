@@ -4,12 +4,13 @@
  * directory, one harness version and one set of budgets: episodes from
  * different ones are never pooled, whatever the directories are called.
  *
- * Columns: n, success, fail, decisions, actions, decide s, elapsed s, decide %.
+ * Columns: budget, n, success, fail, decisions, actions, decide s, elapsed s, decide %.
  * - decisions: model calls that chose what to do (policy: one ask per step; agent: model calls).
  * - actions: charged body actions (budget.ts); – for harnesses that did not charge them.
  * - decide s: exact time waiting on the model (`decide_s`).
  * - elapsed s: brain loop time, first step to goal or budget (`loop_s`).
  * - `*` on a max: at least one episode in the row hit that budget (decisions → model-call or step cap, actions → action cap, elapsed → wall cap).
+ * - budget: the caps these episodes ran under, as recorded: actions/model calls/state chars/seconds.
  * - fail counts goal-not-reached; infrastructure failures show as `+N infra`.
  */
 import { existsSync, readFileSync } from 'node:fs';
@@ -30,11 +31,17 @@ const dirOf = (r: Row) => r._dir ?? r._run;
 const harnessOf = (r: Row) => String(r.harness ?? 'not recorded');
 const cap = (n: unknown) => (n === null ? '∞' : n ?? '?');
 
-/** The budgets this episode ran under, from its own row or its run's manifest. Never from today's defaults. */
+/**
+ * The budgets this episode ran under, from its own row or its run's manifest.
+ * Never from today's defaults. A recorded budget always has a state cap: without
+ * one, the nulls mean "failed before they were set", not "uncapped".
+ */
 function budgetOf(r: Row): string {
   const m = r._manifest?.task_budgets?.[r.task] ?? {};
-  if ('action_budget' in r) return `${cap(r.action_budget)} actions, ${cap(r.model_call_budget)} model calls, ${cap(r.state_chars_budget)} state chars, ${cap(r.wall_budget_s ?? m.wall_s)} s`;
-  return 'steps' in m ? `${m.steps >= 10_000 ? '∞' : m.steps} steps, ${cap(m.wall_s)} s` : 'not recorded';
+  const text = (...caps: unknown[]) => caps.map(cap).join('/');
+  if ('action_budget' in r && typeof r.state_chars_budget === 'number') return text(r.action_budget, r.model_call_budget, r.state_chars_budget, r.wall_budget_s ?? m.wall_s);
+  if ('actions' in m) return text(m.actions, m.model_calls, m.state_chars, m.wall_s);
+  return 'steps' in m ? `${m.steps >= 10_000 ? '∞' : m.steps} steps/${cap(m.wall_s)}` : 'not recorded';
 }
 
 /** A label per run directory: its name, with parent folders added where two directories share it. */
@@ -71,16 +78,14 @@ export function table(rows: Row[]): string {
     const g = JSON.stringify([r.task, budgetOf(r)]);
     groups.set(g, [...(groups.get(g) ?? []), r]);
   }
-  const out = ['| arm | run | harness | task | n | success | fail | decisions | actions | decide s | elapsed s | decide % |', '|---|---|---|---|---|---|---|---|---|---|---|---|'];
-  const budgets = new Set<string>();
+  const out = ['| arm | run | harness | task | budget | n | success | fail | decisions | actions | decide s | elapsed s | decide % |', '|---|---|---|---|---|---|---|---|---|---|---|---|---|'];
   const taskOrder = (id: string) => SUITE.findIndex((t) => t.id === id);
   for (const groups of cohorts.values()) {
     for (const g of [...groups.values()].sort((a, b) => taskOrder(a[0].task) - taskOrder(b[0].task))) {
       const { arm, task } = g[0];
       const run = labels.get(dirOf(g[0]));
       const harness = harnessOf(g[0]);
-      budgets.add(`- ${run} (${harness}) ${task}: ${budgetOf(g[0])}`);
-      const head = `| ${arm} | ${run} | ${harness} | ${task} | ${g.length} |`;
+      const head = `| ${arm} | ${run} | ${harness} | ${task} | ${budgetOf(g[0])} | ${g.length} |`;
       const ok = g.filter((r) => !r.error);
       const infra = g.length - ok.length;
       const fail = `${ok.filter((r) => !r.success).length}${infra ? `+${infra} infra` : ''}`;
@@ -100,9 +105,9 @@ export function table(rows: Row[]): string {
     }
   }
   const commits = [...new Set(rows.map((r) => `${harnessOf(r)}@${r.brain_commit ?? '?'} sdk ${r.strands_sdk ?? r.strands_commit ?? '?'}`))].join('; ');
-  out.push('', 'Cells: median (min–max) per episode. `*` on a max: an episode hit that budget.', `Harness: ${commits}.`, '', 'Budgets, as recorded with each run:', ...budgets);
-  if (rows.some((r) => !('action_budget' in r))) {
-    out.push('', 'Rows without an action budget capped steps. A step was one decision for a policy arm and up to four model calls for an agent, so those arms did not have equal budgets.');
+  out.push('', 'Cells: median (min–max) per episode. `*` on a max: an episode hit that budget.', 'Budget: actions/model calls/state chars/seconds, as recorded with the run.', `Harness: ${commits}.`);
+  if (rows.some((r) => !/^\d+\/|^∞\/|^\?\//.test(budgetOf(r)))) {
+    out.push('', 'Rows with a budget in steps, or none recorded, are from before the shared budget. A step was one decision for a policy arm and up to four model calls for an agent, so those arms did not have equal budgets.');
   }
   return out.join('\n');
 }

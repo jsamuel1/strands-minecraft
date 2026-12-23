@@ -6,6 +6,8 @@
  *     table that came within reach, including one already in the world.
  *   - night accepts the first clock read of the morning. v3 needed a read in the
  *     first 1,000 ticks (50 s), so a long step could miss a survived night.
+ * Every goal counts from the moment the world showed it (goal.ts). v3 looked
+ * only at the end of a step.
  *
  * Every goal is VERIFIED FROM BODY STATE by code, never from the model's
  * say-so. `check(state) → [done, progress]` reads the harness's world snapshot.
@@ -29,6 +31,8 @@ export interface Task {
   /** v3's step number. Not a cap here: the shared action and model-call caps derive from it (budget.ts). UNCAPPED_STEPS = none. */
   maxSteps: number;
   maxWallS: number;
+  /** `check` reads `_crafted`: ask the server for it. Other tasks never wait for the server. */
+  needsCrafted?: true;
   /** RCON commands that shape the world before the bot acts. Never gives items. */
   setup: readonly string[];
 }
@@ -64,7 +68,7 @@ function survive(s: BodyState): [boolean, number] {
 
 export const SUITE: readonly Task[] = [
   { id: 'logs16', goal: 'Collect 16 logs (any wood type).', check: (s) => ratio(countLogs(s), 16), maxSteps: 20, maxWallS: 420, setup: [] },
-  { id: 'wood_tools', goal: 'Craft a crafting table and a wooden pickaxe.', check: woodTools, maxSteps: 24, maxWallS: 480, setup: [] },
+  { id: 'wood_tools', goal: 'Craft a crafting table and a wooden pickaxe.', check: woodTools, needsCrafted: true, maxSteps: 24, maxWallS: 480, setup: [] },
   { id: 'cobble8', goal: 'Get a pickaxe and mine 8 cobblestone.', check: (s) => ratio(countCobble(s), 8), maxSteps: 32, maxWallS: 600, setup: [] },
   { id: 'iron1', goal: 'Obtain at least one iron ore (needs a stone pickaxe).', check: (s) => ratio(countIron(s), 1), maxSteps: 48, maxWallS: 900, setup: [] },
   // Wall-clock binds, never steps: night is 11,500 ticks (575 s) from 12500 (v3 rationale).

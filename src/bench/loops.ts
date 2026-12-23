@@ -6,41 +6,38 @@
  * enforced inside it by an abort signal. `steps` stays v3's telemetry field
  * (a policy decision or an agent turn); it is not a budget.
  *
- * Success is `task.check()` over the WORLD snapshot after every step — never
- * the model's claim. The agent arm gets at most 4 model calls per step, as v3.
+ * Success is `task.check()` over WORLD samples stamped with when they were read
+ * (goal.ts) — never the model's claim, and never when the checking finished. The agent arm gets at most 4 model calls per step, as v3.
  */
 import { Agent, AfterModelCallEvent, AfterToolsEvent, BeforeModelCallEvent, type DecisionModel, type Model, type ToolList } from '@strands-agents/sdk';
 import type { Body } from './body.js';
-import { applyMarks, type BodyState, type Marks, type Task } from './tasks.js';
+import type { Task } from './tasks.js';
+import { GoalWatch } from './goal.js';
 import { budgetedModel, CALLS_PER_STEP, EpisodeBudget, limitsFor } from './budget.js';
 import { PolicyBrain, type ContextProfile } from './policy.js';
-import { decisionRow, pct, type Episode } from './episode.js';
+import { decisionRow, pct, recordLimits, type Episode } from './episode.js';
 
 export interface Clock { now(): number }
 export const realClock: Clock = { now: () => performance.now() / 1000 };
 
-export type { Marks };
-
-/** World truth for the goal check: body state, the server's crafting count and the harness's own marks. */
-export async function goalState(body: Body, marks: Marks): Promise<BodyState> {
-  const { crafted } = await body.stats();
-  const s = body.state();
-  return applyMarks({ inv: s.inv, timeOfDay: s.timeOfDay, counters: { deaths: s.counters.deaths } }, marks, crafted);
-}
-
 /** Start charging this episode: record the shared caps and hand the budget to the body. */
 function openBudget(ep: Episode, task: Task, body: Body): EpisodeBudget {
   const budget = new EpisodeBudget(limitsFor(task));
-  ep.action_budget = budget.limits.actions;
-  ep.model_call_budget = budget.limits.modelCalls;
-  ep.state_chars_budget = budget.limits.stateChars;
-  ep.wall_budget_s = budget.limits.wallS;
+  recordLimits(ep, budget.limits);
   body.setBudget(budget);
   return budget;
 }
 
-/** Record what was used and which budget ended the episode. A provider failure is not a budget hit. */
-function closeBudget(ep: Episode, budget: EpisodeBudget, terminalFailure: boolean): void {
+/** Record the outcome, what was used and which budget ended the episode. A provider failure is not a budget hit. */
+function closeEpisode(ep: Episode, budget: EpisodeBudget, goal: GoalWatch, terminalFailure: boolean): void {
+  ep.progress = goal.progress;
+  if (goal.reachedAt !== null) {
+    ep.success = true;
+    ep.time_to_goal_s = +goal.reachedAt.toFixed(1);
+  } else if (goal.unverified) {
+    // Not a miss: nobody could check. Reported as infrastructure, never as the arm's failure.
+    ep.error = 'VerificationUnavailable: the server did not answer a statistics request the goal depends on';
+  }
   ep.actions_used = budget.actions;
   ep.actions_refused = budget.refused;
   ep.state_chars_max = budget.maxStateChars;
@@ -49,7 +46,7 @@ function closeBudget(ep: Episode, budget: EpisodeBudget, terminalFailure: boolea
   ep.cap_hit = ep.budget_hit === 'wall' ? 'wall' : 'steps';
 }
 
-export async function runPolicy(ep: Episode, model: DecisionModel, profile: ContextProfile, task: Task, body: Body, marks: Marks, clock: Clock = realClock, brainOpts: { wait?: (ms: number, signal?: AbortSignal) => Promise<void>; timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
+export async function runPolicy(ep: Episode, model: DecisionModel, profile: ContextProfile, task: Task, body: Body, clock: Clock = realClock, brainOpts: { wait?: (ms: number, signal?: AbortSignal) => Promise<void>; timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
   const { timeoutSignal = AbortSignal.timeout, ...policyOpts } = brainOpts;
   const budget = openBudget(ep, task, body);
   const shared = { ...profile, stateChars: budget.limits.stateChars };
@@ -61,55 +58,55 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
   const lat: number[] = [];
   const srv: number[] = [];
   const t0 = clock.now();
-  while (!budget.exhausted()) {
-    const used = clock.now() - t0;
-    if (used >= task.maxWallS) break;
-    brain.budget = budget.view(ep.steps, used, ep.progress);
-    // Bound every provider by the episode's remaining wall budget. Provider
-    // defaults (or a hung custom fetch) must not let one decision overrun it.
-    const signal = timeoutSignal(Math.max(1, Math.floor((task.maxWallS - used) * 1000)));
-    const late = () => clock.now() - t0 >= task.maxWallS;
-    budget.bindDeadline(signal, late);
-    const d = await brain.step(signal, late);
-    ep.model_calls += 1;
-    budget.checkState(d.stateChars + d.optionChars);
-    if (d.timedOut && d.error !== null) {
-      // Episode-owned cancellation is budget exhaustion, not provider failure.
-      // Keep decision evidence, but do not blame the model or consume a body step.
-    } else if (d.action === 'error' && d.error) {
-      terminalFailure = true;
-      const name = d.error.split(':')[0];
-      ep.provider_errors[name] = (ep.provider_errors[name] ?? 0) + 1;
-      ep.error_samples[name] ??= d.error.slice(0, 300);
-      if (/Throttl|RateLimit/.test(d.error)) ep.throttles += 1;
-    } else {
-      budget.modelCalls += 1;
-      lat.push(d.latencyMs);
-      if (d.serverLatencyMs !== null) srv.push(d.serverLatencyMs);
-      if (d.modelId && !ep.answering_models.includes(d.modelId)) ep.answering_models.push(d.modelId);
+  const goal = new GoalWatch(task, body, () => clock.now() - t0);
+  budget.onActed = () => goal.sample();
+  try {
+    while (!budget.exhausted()) {
+      const used = clock.now() - t0;
+      if (used >= task.maxWallS) break;
+      brain.budget = budget.view(ep.steps, used, ep.progress);
+      // Bound every provider by the episode's remaining wall budget. Provider
+      // defaults (or a hung custom fetch) must not let one decision overrun it.
+      const signal = timeoutSignal(Math.max(1, Math.floor((task.maxWallS - used) * 1000)));
+      const late = () => clock.now() - t0 >= task.maxWallS;
+      budget.bindDeadline(signal, late);
+      const d = await brain.step(signal, late);
+      ep.model_calls += 1;
+      budget.checkState(d.stateChars + d.optionChars);
+      if (d.timedOut && d.error !== null) {
+        // Episode-owned cancellation is budget exhaustion, not provider failure.
+        // Keep decision evidence, but do not blame the model or consume a body step.
+      } else if (d.action === 'error' && d.error) {
+        terminalFailure = true;
+        const name = d.error.split(':')[0];
+        ep.provider_errors[name] = (ep.provider_errors[name] ?? 0) + 1;
+        ep.error_samples[name] ??= d.error.slice(0, 300);
+        if (/Throttl|RateLimit/.test(d.error)) ep.throttles += 1;
+      } else {
+        budget.modelCalls += 1;
+        lat.push(d.latencyMs);
+        if (d.serverLatencyMs !== null) srv.push(d.serverLatencyMs);
+        if (d.modelId && !ep.answering_models.includes(d.modelId)) ep.answering_models.push(d.modelId);
+      }
+      ep.tokens_in += d.usage.inputTokens ?? 0;
+      ep.tokens_out += d.usage.outputTokens ?? 0;
+      ep.actions.push(`${d.action}:${d.verdict}`);
+      ep.decisions.push(decisionRow(d));
+      if (d.timedOut || terminalFailure) break;
+      ep.steps += 1;
+      await goal.settle();
+      ep.progress = goal.progress;
+      if (goal.reachedAt !== null || budget.expired()) break;
     }
-    ep.tokens_in += d.usage.inputTokens ?? 0;
-    ep.tokens_out += d.usage.outputTokens ?? 0;
-    ep.actions.push(`${d.action}:${d.verdict}`);
-    ep.decisions.push(decisionRow(d));
-    if (d.timedOut || terminalFailure) break;
-    ep.steps += 1;
-    const [done, progress] = task.check(await goalState(body, marks));
-    const elapsed = clock.now() - t0;
-    ep.progress = progress;
-    if (done && elapsed <= task.maxWallS) {
-      ep.success = true;
-      ep.time_to_goal_s = +elapsed.toFixed(1);
-      break;
-    }
-    if (budget.expired()) break;
-  }
+    // The last step may have ended without a check; the world can still have met the goal in time.
+    await goal.settle();
+  } finally { goal.stop(); }
   ep.loop_s = +(clock.now() - t0).toFixed(1);
   ep.decide_s = +(lat.reduce((a, b) => a + b, 0) / 1000).toFixed(2);
   ep.latency_p50_ms = pct(lat, 50);
   ep.latency_p95_ms = pct(lat, 95);
   ep.server_latency_p50_ms = pct(srv, 50);
-  closeBudget(ep, budget, terminalFailure);
+  closeEpisode(ep, budget, goal, terminalFailure);
 }
 
 /** Per-model-call latency and errors from the SDK's own hooks: exact, never estimated. */
@@ -135,7 +132,7 @@ export const AGENT_FIRST_PROMPT = (goal: string) =>
   'Work step by step with your tools. Use the composite tools (find_blocks, dig_vein, craft_item). ' +
   'Do not start journeys or hire workers — just act.';
 
-export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body & { digest?: () => string }, marks: Marks, clock: Clock = realClock, opts: { timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
+export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body & { digest?: () => string }, clock: Clock = realClock, opts: { timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
   const timeoutSignal = opts.timeoutSignal ?? AbortSignal.timeout;
   const budget = openBudget(ep, task, body);
   agent.model = budgetedModel(agent.model, budget);
@@ -144,58 +141,57 @@ export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body
   const stats = instrumentAgent(agent);
   let terminalFailure = false;
   const t0 = clock.now();
-  while (!budget.exhausted()) {
-    const used = clock.now() - t0;
-    if (used >= task.maxWallS) break;
-    const ask = ep.steps === 0 ? AGENT_FIRST_PROMPT(task.goal) : `Status:\n${body.digest?.() ?? ''}\nContinue toward the goal: ${task.goal}`;
-    const prompt = `${ask}\nBudget: ${JSON.stringify(budget.view(ep.steps, used, ep.progress))}`;
-    const remainingMs = Math.max(1, Math.floor((task.maxWallS - used) * 1000));
-    const signal = timeoutSignal(remainingMs);
-    budget.bindDeadline(signal, () => clock.now() - t0 >= task.maxWallS);
-    let cancelled = false;
-    let invocationFailed = false;
-    const toolCallsBefore = body.state().counters.toolCalls;
-    body.setBusy(true);
-    try {
-      const r = await agent.invoke(prompt, { limits: { turns: Math.min(CALLS_PER_STEP, budget.callsLeft()) }, cancelSignal: signal });
-      const u = r.metrics?.latestAgentInvocation?.usage;
-      if (u) {
-        ep.tokens_in += u.inputTokens ?? 0;
-        ep.tokens_out += u.outputTokens ?? 0;
-        ep.cache_read_tokens += u.cacheReadInputTokens ?? 0;
-        ep.cache_write_tokens += u.cacheWriteInputTokens ?? 0;
+  const goal = new GoalWatch(task, body, () => clock.now() - t0);
+  budget.onActed = () => goal.sample();
+  try {
+    while (!budget.exhausted()) {
+      const used = clock.now() - t0;
+      if (used >= task.maxWallS) break;
+      const ask = ep.steps === 0 ? AGENT_FIRST_PROMPT(task.goal) : `Status:\n${body.digest?.() ?? ''}\nContinue toward the goal: ${task.goal}`;
+      const prompt = `${ask}\nBudget: ${JSON.stringify(budget.view(ep.steps, used, ep.progress))}`;
+      const remainingMs = Math.max(1, Math.floor((task.maxWallS - used) * 1000));
+      const signal = timeoutSignal(remainingMs);
+      budget.bindDeadline(signal, () => clock.now() - t0 >= task.maxWallS);
+      let cancelled = false;
+      let invocationFailed = false;
+      const toolCallsBefore = body.state().counters.toolCalls;
+      body.setBusy(true);
+      try {
+        const r = await agent.invoke(prompt, { limits: { turns: Math.min(CALLS_PER_STEP, budget.callsLeft()) }, cancelSignal: signal });
+        const u = r.metrics?.latestAgentInvocation?.usage;
+        if (u) {
+          ep.tokens_in += u.inputTokens ?? 0;
+          ep.tokens_out += u.outputTokens ?? 0;
+          ep.cache_read_tokens += u.cacheReadInputTokens ?? 0;
+          ep.cache_write_tokens += u.cacheWriteInputTokens ?? 0;
+        }
+        cancelled = r.stopReason === 'cancelled';
+      } catch (err) {
+        invocationFailed = true;
+        terminalFailure = true;
+        const n = err instanceof Error ? err.name : 'Error';
+        ep.error_samples[n] ??= (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      } finally {
+        body.setBusy(false);
       }
-      cancelled = r.stopReason === 'cancelled';
-    } catch (err) {
-      invocationFailed = true;
-      terminalFailure = true;
-      const n = err instanceof Error ? err.name : 'Error';
-      ep.error_samples[n] ??= (err instanceof Error ? err.message : String(err)).slice(0, 300);
-    } finally {
-      body.setBusy(false);
+      const actionAttempted = body.state().counters.toolCalls > toolCallsBefore;
+      // Provider failure or deadline cancellation before any tool ran is not an
+      // embodied step. If tools already ran, retain one world-checked step even
+      // when the invocation later fails or the deadline cancels the turn.
+      if (!actionAttempted && (invocationFailed || cancelled)) break;
+      ep.steps += 1;
+      // A turn can start inside the budget and finish after it. A goal it reached
+      // in time counts; one reached after the shared deadline does not.
+      await goal.settle();
+      ep.progress = goal.progress;
+      if (goal.reachedAt !== null || cancelled || invocationFailed || budget.expired()) break;
     }
-    const actionAttempted = body.state().counters.toolCalls > toolCallsBefore;
-    // Provider failure or deadline cancellation before any tool ran is not an
-    // embodied step. If tools already ran, retain one world-checked step even
-    // when the invocation later fails or the deadline cancels the turn.
-    if (!actionAttempted && (invocationFailed || cancelled)) break;
-    ep.steps += 1;
-    // A turn can start inside the budget and finish after it. Judge resulting
-    // world state, but never score a goal reached outside the shared deadline.
-    const [done, progress] = task.check(await goalState(body, marks));
-    const elapsed = clock.now() - t0;
-    ep.progress = progress;
-    if (done && elapsed <= task.maxWallS) {
-      ep.success = true;
-      ep.time_to_goal_s = +elapsed.toFixed(1);
-      break;
-    }
-    if (cancelled || invocationFailed || budget.expired()) break;
-  }
+    await goal.settle();
+  } finally { goal.stop(); }
   ep.loop_s = +(clock.now() - t0).toFixed(1);
   // A model/provider failure is neither a step nor wall-cap hit. The error
   // sample/provider counter carries that terminal cause.
-  closeBudget(ep, budget, terminalFailure);
+  closeEpisode(ep, budget, goal, terminalFailure);
   ep.model_calls = stats.latencies.length;
   ep.call_latencies_ms = stats.latencies;
   ep.decide_s = +(stats.latencies.reduce((a, b) => a + b, 0) / 1000).toFixed(2);

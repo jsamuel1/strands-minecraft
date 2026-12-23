@@ -63,6 +63,8 @@ export class EpisodeBudget {
   /** The largest state any request carried. */
   maxStateChars = 0;
 
+  /** Called as each acting call ends, so its effect is read while it is fresh. */
+  onActed: () => void = () => {};
   /** Aborts at the episode deadline. */
   signal: AbortSignal | null = null;
   private late: () => boolean = () => false;
@@ -156,7 +158,7 @@ export function budgetTools<T extends Tool>(tools: T[], current: () => EpisodeBu
               void source.return(undefined as unknown as ToolResultBlock).catch(() => undefined);
               return failed(abandoned(name));
             }
-            if (next.done) return next.value;
+            if (next.done) { budget.onActed(); return next.value; }
             yield next.value;
           }
         };
@@ -166,8 +168,10 @@ export function budgetTools<T extends Tool>(tools: T[], current: () => EpisodeBu
           const budget = current();
           if (budget && !budget.tryAction(name)) throw new Error(budget.refusal(name));
           const work = Promise.resolve((v as (...a: unknown[]) => unknown).apply(obj, args));
-          const out = await untilDeadline(work, READ_ONLY_TOOLS.has(name) ? null : budget?.signal);
+          if (!budget || READ_ONLY_TOOLS.has(name)) return work;
+          const out = await untilDeadline(work, budget.signal);
           if (out === ABANDONED) throw new Error(abandoned(name));
+          budget.onActed();
           return out;
         };
       }

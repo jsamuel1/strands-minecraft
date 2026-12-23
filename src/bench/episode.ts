@@ -3,6 +3,7 @@
  * (brain/src/mcbench/runner.py) so the two harnesses' JSONL can be read by the
  * same report. New fields are additive; `harness` says which harness wrote it.
  */
+import type { BudgetLimits } from './budget.js';
 import type { Decision } from './policy.js';
 
 /** v2: one action, model-call and state budget for every arm. v1 rows had per-arm budgets, so they are a separate cohort. */
@@ -85,6 +86,14 @@ export function newEpisode(p: Pick<Episode, 'run_id' | 'arm' | 'kind' | 'model_l
     cap_hit: null, budget_hit: null, action_budget: null, model_call_budget: null, wall_budget_s: null, actions_used: null, actions_refused: null, state_chars_max: null, loop_s: null, decide_s: null, call_latencies_ms: [], state_chars_budget: null, history_steps_budget: null,
     context_profile: {}, harness: HARNESS, option_rendering: null, setup_s: null, mc_image: null,
   };
+}
+
+/** The caps this episode runs under. Set before the world starts, so a row that fails in setup still says. */
+export function recordLimits(ep: Episode, l: BudgetLimits): void {
+  ep.action_budget = l.actions;
+  ep.model_call_budget = l.modelCalls;
+  ep.state_chars_budget = l.stateChars;
+  ep.wall_budget_s = l.wallS;
 }
 
 /** Python `statistics.quantiles(xs, n=100, method="inclusive")[q-1]`, rounded to 0.1 — v3's _pct. */

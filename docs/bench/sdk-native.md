@@ -136,7 +136,7 @@ stores the exact request text's source object and every new run is a separate
 harness cohort.
 
 Every decision/turn gets an abort signal for the remaining episode
-wall budget. Success is `task.check()` over world state after each step.
+wall budget. Success is `task.check()` over world samples, see [When a goal counts](#when-a-goal-counts).
 Infrastructure failures (`error`) remain separate in reports. Terminal provider
 failures are identifiable through `provider_errors` with no `cap_hit`, rather
 than being mislabelled as budget exhaustion. An episode process that dies without writing a row gets an infra row.
@@ -157,6 +157,26 @@ not re-scored, so compare wood_tools and night across harnesses with care.
   needed a read in the first 1,000 ticks (50 s) of the day, so an arm with long
   steps could survive and still fail. A missing world time is ignored, never taken
   as dawn.
+
+### When a goal counts
+
+`src/bench/goal.ts` samples the world after every acting tool call, once a second,
+and at the end of every step. A goal counts if a sample **read** before the wall
+deadline shows it, and `time_to_goal_s` is the time of that sample. How long the
+checking takes, or how long the agent's turn runs on afterwards, does not matter.
+v3 looked only at the end of a step, so a goal reached during a long turn could be
+missed.
+
+- Only wood_tools asks the server for crafting counts. The server handles a
+  client's packets in order, so its answer describes the moment of the request,
+  however late it arrives.
+- If the server does not answer and later answers cannot settle it, the episode is
+  an infrastructure error (`VerificationUnavailable`), not a failure of the arm.
+- Any moment counts: 16 logs that are later crafted into planks were still
+  collected.
+- A call still running at the deadline is seen by the one-second samples, so a goal
+  it reached in its last second can be missed.
+- A provider failure does not cancel a goal the world had already shown.
 
 ### One budget for every arm
 
@@ -238,8 +258,8 @@ npm run bench -- report bench-results/sdk-native/smoke
 ```
 
 `report` takes several directories. It never pools two of them, two harness
-versions or two sets of budgets into one row, and prints the budgets recorded
-with each run.
+versions or two sets of budgets into one row, and shows on each row the budget
+recorded with the run. An episode that failed during setup stays with its run.
 
 **3. A cohort:** `--arms decider,jev,llm-policy,agent --tasks logs16,wood_tools,cobble8,iron1,night --n 3`.
 Arms within one (task, episode) are interleaved.

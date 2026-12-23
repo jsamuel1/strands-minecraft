@@ -11,6 +11,7 @@ import {
 } from '@strands-agents/sdk';
 import { FakeWorld, fakeBot } from './fake-bot.js';
 import { budgetTools, budgetedModel, EpisodeBudget, fitMessages, limitsFor, messageChars, pyJson, READ_ONLY_TOOLS, stateCharsCap } from '../src/bench/budget.js';
+import { GoalWatch } from '../src/bench/goal.js';
 import { buildAgent, runAgent, runPolicy } from '../src/bench/loops.js';
 import { applyStatistics, Rig, type MountedTool } from '../src/bench/rig.js';
 import { decisionState, INSTRUCTION, PolicyBrain, PROFILES, sleep, type Observation } from '../src/bench/policy.js';
@@ -85,7 +86,7 @@ test('agent: several tool calls in one turn are charged one by one and stop at t
   const rig = rigWith([tool('act', () => { ran += 1; return 'acted'; })]);
   const model = new ToolCaller([['act'], ['act'], ['act'], ['look_around'], ['act'], ['act'], ['act']]);
   const ep = episode('agent');
-  await runAgent(ep, buildAgent(model, rig.tools, 'test'), one, rig, {}, still);
+  await runAgent(ep, buildAgent(model, rig.tools, 'test'), one, rig, still);
   assert.equal(ran, 4, 'six acting calls in one turn, four allowed');
   assert.deepEqual([ep.actions_used, ep.actions_refused, ep.action_budget], [4, 2, 4]);
   assert.equal(model.requests.length, 1, 'no further model call once the actions are spent');
@@ -100,7 +101,7 @@ test('policy: the same cap binds a macro-action part-way through its tool calls'
   }
   const rig = rigWith();
   const ep = episode('policy');
-  await runPolicy(ep, new First(), PROFILES.jev, one, rig, {}, still, { wait: async () => {} });
+  await runPolicy(ep, new First(), PROFILES.jev, one, rig, still, { wait: async () => {} });
   assert.deepEqual([ep.actions_used, ep.action_budget, ep.budget_hit], [4, 4, 'actions']);
   const acted = Object.entries(rig.toolCounts).filter(([n]) => !READ_ONLY_TOOLS.has(n)).reduce((t, [, c]) => t + c, 0);
   assert.equal(acted, 4, 'the body ran exactly the charged calls');
@@ -109,13 +110,13 @@ test('policy: the same cap binds a macro-action part-way through its tool calls'
 test('agent: answered model calls share the cap; reading the world is free but costs the call', async () => {
   const rig = rigWith();
   const ep = episode('agent');
-  await runAgent(ep, buildAgent(new ToolCaller([['get_status']]), rig.tools, 'test'), one, rig, {}, still);
+  await runAgent(ep, buildAgent(new ToolCaller([['get_status']]), rig.tools, 'test'), one, rig, still);
   assert.deepEqual([ep.model_calls, ep.actions_used, ep.budget_hit], [4, 0, 'model_calls']);
 });
 
 test('agent: a turn that calls no tool still spends its model call, so a talking agent ends', async () => {
   const ep = episode('agent');
-  await runAgent(ep, buildAgent(new ToolCaller([]), [], 'test'), one, rigWith(), {}, still);
+  await runAgent(ep, buildAgent(new ToolCaller([]), [], 'test'), one, rigWith(), still);
   assert.deepEqual([ep.model_calls, ep.steps, ep.budget_hit], [4, 4, 'model_calls']);
 });
 
@@ -158,7 +159,7 @@ test('agent: every request the provider receives is within the shared state cap'
   const model = new ToolCaller([['act'], ['act']]);
   const agent = buildAgent(model, rig.tools, 'test');
   const ep = episode('agent');
-  await runAgent(ep, agent, { ...TASKS.logs16, maxSteps: 4 }, rig, {}, still);
+  await runAgent(ep, agent, { ...TASKS.logs16, maxSteps: 4 }, rig, still);
   assert.equal(model.requests.length, 8, '16 actions, two per call');
   for (const m of model.requests) { assert.ok(messageChars(m) <= 7_500, String(messageChars(m))); assertValid(m); }
   assert.ok(ep.state_chars_max! > 5_000 && ep.state_chars_max! <= ep.state_chars_budget!);
@@ -274,7 +275,7 @@ test('policy: an answer that arrives after the deadline runs nothing', async () 
   const rig = rigWith();
   const c = new AbortController();
   const ep = episode('policy');
-  await runPolicy(ep, new Answers(() => c.abort()), PROFILES.decider, TASKS.logs16, rig, {}, still, { wait: async () => {}, timeoutSignal: () => c.signal });
+  await runPolicy(ep, new Answers(() => c.abort()), PROFILES.decider, TASKS.logs16, rig, still, { wait: async () => {}, timeoutSignal: () => c.signal });
   assert.deepEqual(acted(rig), []);
   assert.deepEqual([ep.steps, ep.actions_used, ep.actions_refused, ep.budget_hit], [0, 0, 0, 'wall']);
   assert.deepEqual(ep.provider_errors, {});
@@ -285,7 +286,7 @@ test('policy: an answer that arrives after the deadline runs nothing', async () 
 test('policy: the clock alone stops a late answer, when the signal timer has not fired', async () => {
   const rig = rigWith();
   const clock = { t: 0, now() { return this.t; } };
-  await runPolicy(episode('policy'), new Answers(() => { clock.t = 421; }), PROFILES.decider, TASKS.logs16, rig, {}, clock, { wait: async () => {}, timeoutSignal: () => new AbortController().signal });
+  await runPolicy(episode('policy'), new Answers(() => { clock.t = 421; }), PROFILES.decider, TASKS.logs16, rig, clock, { wait: async () => {}, timeoutSignal: () => new AbortController().signal });
   assert.deepEqual(acted(rig), []);
 });
 
@@ -301,7 +302,7 @@ test('policy: a deadline between the tool calls of one action stops the rest', a
     return { ok: true, text: 'ok', data: null };
   };
   const ep = episode('policy');
-  await runPolicy(ep, new Answers(undefined, 'fell_tree_0'), PROFILES.decider, TASKS.logs16, body, {}, still, { wait: async () => {}, timeoutSignal: () => c.signal });
+  await runPolicy(ep, new Answers(undefined, 'fell_tree_0'), PROFILES.decider, TASKS.logs16, body, still, { wait: async () => {}, timeoutSignal: () => c.signal });
   assert.deepEqual(ran, ['dig_vein'], 'collect_ground_items never started');
   assert.deepEqual([ep.steps, ep.budget_hit], [1, 'wall'], 'the action that ran is still a step');
 });
@@ -330,7 +331,7 @@ test('a tool still running at the deadline is not waited for: rig.call and the r
 
   const rig = rigWith([hang()]);
   const ep = episode('agent');
-  await runAgent(ep, buildAgent(new ToolCaller([['hang']]), rig.tools, 'test'), TASKS.logs16, rig, {}, still, { timeoutSignal: soon });
+  await runAgent(ep, buildAgent(new ToolCaller([['hang']]), rig.tools, 'test'), TASKS.logs16, rig, still, { timeoutSignal: soon });
   assert.deepEqual([ep.budget_hit, ep.actions_used], ['wall', 1]);
 });
 
@@ -346,20 +347,145 @@ test('statistics: crafted and placed counts are absolute, and unlisted items kee
   assert.deepEqual(s, { crafted: { crafting_table: 2 }, placed: { crafting_table: 1 } });
 });
 
-test('rig.stats: asks the server, and an unanswered request returns the last known counts', async () => {
+/** A Rig whose connection answers statistics requests only when told to. */
+async function rigWithServer() {
   const { EventEmitter } = await import('node:events');
   const { bot } = fakeBot(new FakeWorld(), { position: [0, 64, 0], blockNames: ['stone'] });
   const writes: unknown[] = [];
-  let answer = true;
-  const client = Object.assign(new EventEmitter(), {
-    write(name: string, data: unknown) { writes.push([name, data]); if (answer) setImmediate(() => client.emit('statistics', { entries: [{ categoryId: 1, statisticId: 7, value: 1 }] })); },
-  });
-  Object.assign(bot, { _client: client });
+  const connect = () => {
+    const client = Object.assign(new EventEmitter(), { write: (name: string, data: unknown) => { writes.push([name, data]); } });
+    Object.assign(bot, { _client: client });
+    return client;
+  };
+  let client = connect();
   (bot as unknown as { registry: { items: Record<number, { name: string }> } }).registry.items[7] = { name: 'crafting_table' };
-  const rig = new Rig({ bot, onEachBot: (w: (b: unknown) => void) => w(bot), epoch: () => 0, retire: () => {} } as unknown as LiveBody, { rails: false });
-  assert.deepEqual((await rig.stats()).crafted, { crafting_table: 1 });
-  assert.deepEqual(writes, [['client_command', { actionId: 1 }]]);
-  answer = false;
-  assert.deepEqual((await rig.stats(20)).crafted, { crafting_table: 1 });
-  assert.equal(client.listenerCount('statistics'), 1, 'no listener leaks');
+  let reconnect!: () => void;
+  const rig = new Rig({ bot, onEachBot: (w: (b: unknown) => void) => { w(bot); reconnect = () => { client = connect(); w(bot); }; }, epoch: () => 0, retire: () => {} } as unknown as LiveBody, { rails: false });
+  return { rig, writes, reconnect, answer: (value: number) => client.emit('statistics', { entries: [{ categoryId: 1, statisticId: 7, value }] }) };
+}
+
+test('rig.stats: each request gets its own answer, in order, and no answer is null', async () => {
+  const { rig, writes, reconnect, answer } = await rigWithServer();
+  const [first, second] = [rig.stats(), rig.stats()];
+  answer(1);
+  answer(2);
+  assert.deepEqual([(await first)!.crafted, (await second)!.crafted], [{ crafting_table: 1 }, { crafting_table: 2 }]);
+  assert.deepEqual(writes[0], ['client_command', { actionId: 1 }]);
+  assert.equal(await rig.stats(10), null, 'no answer is not an old answer');
+  const next = rig.stats();
+  answer(3); // belongs to the request that timed out
+  answer(4);
+  assert.deepEqual((await next)!.crafted, { crafting_table: 4 });
+  const lost = rig.stats();
+  reconnect();
+  const fresh = rig.stats();
+  answer(5);
+  assert.equal(await lost, null, 'a dropped connection never answers');
+  assert.deepEqual((await fresh)?.crafted, { crafting_table: 5 }, 'and its requests do not take the new one\'s answers');
+});
+
+// ── the goal counts from when the world showed it ────────────────────────────
+
+/** A body whose bag and clock the test sets, and whose statistics answers take `delay` of clock time. */
+function slowServer(delay: number, o: { silent?: boolean } = {}) {
+  const w = { t: 0, inv: {} as Record<string, number>, crafted: {} as Record<string, number>, asked: 0 };
+  const base = busyBody();
+  const body: Body = {
+    ...base,
+    state: () => ({ ...base.state(), inv: { ...w.inv } }),
+    stats: async () => { w.asked += 1; const then = { ...w.crafted }; w.t += delay; return o.silent ? null : { crafted: then, placed: {} }; },
+  };
+  return { w, body, clock: { now: () => w.t } };
+}
+
+const capped = (id: string, maxWallS: number) => ({ ...TASKS[id], maxWallS });
+const never = () => new AbortController().signal;
+
+for (const [when, success] of [[1.75, true], [2.25, false]] as const) {
+  test(`policy: a goal reached at ${when} s of 2 s ${success ? 'counts' : 'does not count'}, however slow the checking is`, async () => {
+    const { w, body, clock } = slowServer(5);
+    const call = body.call.bind(body);
+    body.call = async (tool, args) => { if (tool === 'dig_vein') { w.t = when; w.inv = { oak_log: 16 }; } return call(tool, args); };
+    const ep = episode('policy');
+    await runPolicy(ep, new Answers(undefined, 'fell_tree_0'), PROFILES.decider, capped('logs16', 2), body, clock, { wait: async () => {}, timeoutSignal: never });
+    assert.equal(ep.success, success);
+    assert.deepEqual([ep.progress, ep.time_to_goal_s], [1, success ? 1.8 : null]);
+    assert.equal(ep.budget_hit, success ? null : 'wall');
+    assert.equal(w.asked, 0, 'logs16 never asks the server for crafting counts');
+  });
+
+  test(`agent: a goal reached at ${when} s of 2 s ${success ? 'counts' : 'does not count'}, though the turn ends later`, async () => {
+    const clock = { t: 0, now() { return this.t; } };
+    const rig = rigWith([tool('act', () => { clock.t = when; inv.oak_log = 16; return 'acted'; })]);
+    const inv: Record<string, number> = {};
+    const state = rig.state.bind(rig);
+    rig.state = () => ({ ...state(), inv: { ...inv } });
+    const model = new ToolCaller([['act']], (n) => { if (n === 2) clock.t = 3; return undefined; });
+    const ep = episode('agent');
+    await runAgent(ep, buildAgent(model, rig.tools, 'test'), capped('logs16', 2), rig, clock, { timeoutSignal: never });
+    assert.deepEqual([ep.success, ep.time_to_goal_s], [success, success ? 1.8 : null]);
+  });
+}
+
+test('wood_tools: a late answer describes the moment it was asked', async () => {
+  const { w, body } = slowServer(5);
+  const goal = new GoalWatch(capped('wood_tools', 2), body, () => w.t);
+  await goal.settle();
+  w.t = 1.5;
+  w.crafted = { crafting_table: 1, wooden_pickaxe: 1 };
+  await goal.settle();
+  goal.stop();
+  assert.deepEqual([goal.reachedAt, goal.unverified], [1.5, false]);
+
+  const late = slowServer(0);
+  const missed = new GoalWatch(capped('wood_tools', 2), late.body, () => late.w.t);
+  late.w.t = 2.5;
+  late.w.crafted = { crafting_table: 1, wooden_pickaxe: 1 };
+  await missed.settle();
+  missed.stop();
+  assert.deepEqual([missed.reachedAt, missed.unverified], [null, false], 'crafted after the deadline: a proven miss');
+});
+
+test('wood_tools: a server that does not answer is infrastructure, not a miss', async () => {
+  const { body, clock } = slowServer(1, { silent: true });
+  const ep = episode('policy');
+  await runPolicy(ep, new Answers(undefined, 'wait'), PROFILES.decider, capped('wood_tools', 2), body, clock, { wait: async () => {}, timeoutSignal: never });
+  assert.equal(ep.success, false);
+  assert.match(ep.error!, /VerificationUnavailable/);
+});
+
+test('an unanswered check in time stays unproven when only a late answer shows the goal', async () => {
+  const w = { t: 0, crafted: {} as Record<string, number>, answers: true };
+  const body = { state: busyBody().state, stats: async () => (w.answers ? { crafted: { ...w.crafted }, placed: {} } : null) };
+  const goal = new GoalWatch(capped('wood_tools', 2), body, () => w.t);
+  w.answers = false;
+  w.t = 1.9;
+  await goal.settle();
+  assert.equal(goal.unverified, true);
+  w.answers = true;
+  w.t = 2.5;
+  w.crafted = { crafting_table: 1, wooden_pickaxe: 1 };
+  await goal.settle();
+  assert.deepEqual([goal.reachedAt, goal.unverified], [null, true]);
+  w.crafted = {};
+  await goal.settle();
+  goal.stop();
+  assert.equal(goal.unverified, false, 'counts only rise, so a later shortfall proves the miss');
+});
+
+test('night: a dawn during a long model call counts, and the watch stops with the episode', async () => {
+  let t = 0;
+  let tick = 23_900;
+  const body = { ...busyBody(), state: () => ({ ...busyBody().state(), timeOfDay: tick }) };
+  class Slow extends DecisionModel {
+    protected async _ask(): Promise<never> {
+      t = 100; tick = 300;
+      await new Promise((r) => setTimeout(r, 1_200)); // one real sampling interval
+      t = 700; tick = 9_000;
+      throw new Error('provider gone');
+    }
+  }
+  const ep = episode('policy');
+  await runPolicy(ep, new Slow(), PROFILES.decider, TASKS.night, body, { now: () => t }, { wait: async () => {}, timeoutSignal: never });
+  assert.deepEqual([ep.success, ep.time_to_goal_s, ep.budget_hit], [true, 100, null]);
 });
