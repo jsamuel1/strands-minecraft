@@ -5,9 +5,9 @@
  * different ones are never pooled, whatever the directories are called.
  *
  * Columns: budget, n, success, fail, decisions, actions, decide s, elapsed s, decide %.
- * - decisions: model calls that chose what to do (policy: one ask per step; agent: model calls).
+ * - decisions: model requests sent, answered or not (policy: one per step; agent: up to four).
  * - actions: charged body actions (budget.ts); – for harnesses that did not charge them.
- * - decide s: exact time waiting on the model (`decide_s`).
+ * - decide s: exact time in those same requests, including ones that failed or were cancelled (`decide_s`).
  * - elapsed s: brain loop time, first step to goal or budget (`loop_s`).
  * - `*` on a max: at least one episode in the row hit that budget (decisions → model-call or step cap, actions → action cap, elapsed → wall cap).
  * - budget: the caps these episodes ran under, as recorded: actions/model calls/state chars/seconds.

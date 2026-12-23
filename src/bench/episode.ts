@@ -58,7 +58,9 @@ export interface Episode {
   /** Largest state any request carried (policy: with its options), in the unit of state_chars_budget. */
   state_chars_max: number | null;
   loop_s: number | null;
+  /** Seconds spent in model requests: the sum of call_latencies_ms. */
   decide_s: number | null;
+  /** One entry per request sent (model_calls), whatever became of it: see recordCalls. */
   call_latencies_ms: number[];
   state_chars_budget: number | null;
   history_steps_budget: number | null;
@@ -106,6 +108,27 @@ export function pct(xs: number[], q: number): number | null {
   const lo = Math.floor(pos);
   const hi = Math.min(m, lo + 1);
   return Math.round((s[lo] + (s[hi] - s[lo]) * (pos - lo)) * 10) / 10;
+}
+
+/**
+ * Every latency number of an episode, from one population for both arm kinds:
+ * each model request sent, timed until it was answered, failed or was cancelled.
+ * A request that was never sent is not in it. Only answered requests are charged
+ * to the model-call budget (budget.ts), so that count can be lower.
+ */
+export function recordCalls(ep: Episode, sentMs: number[]): void {
+  ep.call_latencies_ms = sentMs.map((ms) => +ms.toFixed(1));
+  ep.model_calls = sentMs.length;
+  ep.decide_s = +(sentMs.reduce((a, b) => a + b, 0) / 1000).toFixed(2);
+  ep.latency_p50_ms = pct(sentMs, 50);
+  ep.latency_p95_ms = pct(sentMs, 95);
+}
+
+/** Count a failed model request against its provider. A cancellation by the episode is not one. */
+export function recordProviderError(ep: Episode, name: string, message: string): void {
+  ep.provider_errors[name] = (ep.provider_errors[name] ?? 0) + 1;
+  ep.error_samples[name] ??= message.slice(0, 300);
+  if (/Throttl|RateLimit/.test(`${name}: ${message}`)) ep.throttles += 1;
 }
 
 /** The per-decision row v3 stored, keyed identically. */

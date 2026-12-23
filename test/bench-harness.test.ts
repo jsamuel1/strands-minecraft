@@ -339,7 +339,7 @@ test('policy episode: a terminal decision-model failure is recorded once without
   assert.equal(ep.model_calls, 1, 'terminal provider failure does not retry until the action cap');
   assert.equal(ep.provider_errors.ModelThrottledError, 1);
   assert.equal(ep.throttles, 1);
-  assert.equal(ep.latency_p50_ms, null, 'failed calls are not latency samples');
+  assert.equal(ep.call_latencies_ms.length, 1, 'a failed call was sent, so its time counts, as for an agent');
   assert.equal(ep.cap_hit, null, 'provider failure is not a step or wall cap');
   assert.ok(!b.calls.some(([t]) => t === 'dig_vein'));
   const b2 = new FakeBody();

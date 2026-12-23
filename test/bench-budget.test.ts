@@ -3,10 +3,10 @@
  * where a tool runs and where a request is sent. The agent tests use the real
  * SDK Agent, which runs tools through `stream(ToolContext)`.
  */
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
+  Agent, BeforeModelCallEvent, DefaultModelRetryStrategy, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
   DecisionModel, type DecisionCallOptions, type DecisionInput, type DecisionResult, type ModelStreamEvent, type Question, type StreamOptions,
 } from '@strands-agents/sdk';
 import { FakeWorld, fakeBot } from './fake-bot.js';
@@ -499,8 +499,9 @@ test('wood_tools: crafted after the deadline is a miss', async () => {
  * One wood_tools episode of either arm on the virtual server, capped at 2 s. Each
  * acting call takes 0.9 s; the first crafts the table, the second the pickaxe.
  */
-async function craftEpisode(kind: 'policy' | 'agent', delay: (n: number) => [number, number], o: { think?: number } = {}) {
+async function craftEpisode(kind: 'policy' | 'agent', delay: (n: number) => [number, number], o: { think?: number; t?: TestContext } = {}) {
   const w = virtualServer();
+  o.t?.mock.method(performance, 'now', () => w.t * 1_000); // model calls are timed on the same clock
   w.delay = delay;
   const items = ['crafting_table', 'wooden_pickaxe'];
   const ran: string[] = [];
@@ -559,14 +560,79 @@ for (const kind of ['policy', 'agent'] as const) {
     assert.ok(ep.loop_s! < 2.3, String(ep.loop_s));
   });
 
-  test(`${kind}: proof that arrives during the next step ends it, and the step is not counted`, async () => {
-    const { ran, ep } = await craftEpisode(kind, (n) => [0, n > 1 ? 0.1 : 0], { think: 0.15 });
+  test(`${kind}: proof that arrives during the next step ends it, and the step is not counted`, async (t) => {
+    const { ran, ep } = await craftEpisode(kind, (n) => [0, n > 1 ? 0.1 : 0], { think: 0.15, t });
     assert.deepEqual(ran, ['crafting_table', 'wooden_pickaxe'], 'nothing is done after the goal');
     assert.deepEqual([ep.success, ep.steps, ep.time_to_goal_s, ep.error], [true, 2, 1.9, null]);
     assert.deepEqual(ep.provider_errors, {});
-    if (kind === 'policy') assert.deepEqual([ep.decisions.length, ep.model_calls], [2, 3], 'the cancelled call was sent, so it is counted as a call');
+    if (kind === 'policy') assert.equal(ep.decisions.length, 2);
+    // Two steps are two calls for a policy and four for an agent. The last call was sent and then cancelled.
+    assert.deepEqual(ep.call_latencies_ms, [...Array(kind === 'policy' ? 2 : 4).fill(0), 150]);
+    assert.deepEqual([ep.model_calls, ep.decide_s], [ep.call_latencies_ms.length, 0.15], 'the same wait is the same decision time for both arms');
   });
 }
+
+// ── what the latency numbers cover ───────────────────────────────────────────
+
+/** What becomes of a request 100 ms after it was sent. */
+const OUTCOMES: Record<string, (deadline: AbortController) => void> = {
+  answered: () => {},
+  'failed by the provider': () => { throw new ModelThrottledError('slow down'); },
+  'cancelled at the deadline': (deadline) => { deadline.abort(new DOMException('timeout', 'TimeoutError')); throw deadline.signal.reason; },
+};
+
+for (const kind of ['policy', 'agent'] as const) {
+  for (const [outcome, end] of Object.entries(OUTCOMES)) {
+    test(`${kind}: every request ${outcome} is timed`, async (t) => {
+      let ms = 0;
+      let sent = 0;
+      t.mock.method(performance, 'now', () => ms);
+      const deadline = new AbortController();
+      const request = () => { sent += 1; ms += 100; end(deadline); };
+      const ep = episode(kind);
+      const timeoutSignal = () => deadline.signal;
+      if (kind === 'policy') await runPolicy(ep, new Answers(request), PROFILES.decider, one, rigWith(), still, { wait: async () => {}, timeoutSignal });
+      // Without the SDK's own throttle retries: they wait for seconds, and a policy arm has none.
+      else await runAgent(ep, new Agent({ model: new ToolCaller([], () => { request(); return undefined; }), printer: false, retryStrategy: null }), one, rigWith(), still, { timeoutSignal });
+      assert.ok(sent > 0);
+      assert.deepEqual(ep.call_latencies_ms, Array(sent).fill(100));
+      assert.deepEqual([ep.model_calls, ep.decide_s, ep.latency_p50_ms, ep.latency_p95_ms], [sent, sent / 10, 100, 100]);
+      const failed = outcome === 'failed by the provider';
+      assert.deepEqual([ep.provider_errors, ep.throttles], failed ? [{ ModelThrottledError: 1 }, 1] : [{}, 0]);
+    });
+  }
+
+  test(`${kind}: a request cancelled before it is sent is not a call`, async () => {
+    const deadline = new AbortController();
+    const cancel = () => deadline.abort(new DOMException('timeout', 'TimeoutError'));
+    let sent = 0;
+    const ep = episode(kind);
+    const rig = rigWith();
+    const timeoutSignal = () => deadline.signal;
+    if (kind === 'policy') {
+      const call = rig.call.bind(rig);
+      rig.call = async (name, args) => { cancel(); return call(name, args); }; // while it looks around
+      await runPolicy(ep, new Answers(() => { sent += 1; }), PROFILES.decider, one, rig, still, { wait: async () => {}, timeoutSignal });
+    } else {
+      const agent = buildAgent(new ToolCaller([], () => { sent += 1; return undefined; }), [], 'test');
+      agent.addHook(BeforeModelCallEvent, cancel);
+      await runAgent(ep, agent, one, rig, still, { timeoutSignal });
+    }
+    assert.deepEqual([sent, ep.model_calls, ep.call_latencies_ms, ep.decide_s, ep.latency_p95_ms], [0, 0, [], 0, null]);
+    assert.deepEqual([ep.provider_errors, ep.budget_hit], [{}, 'wall']);
+  });
+}
+
+test('agent: the pause before an SDK throttle retry is not model time', async (t) => {
+  let ms = 0;
+  t.mock.method(performance, 'now', () => ms);
+  const model = new ToolCaller([], (n) => { ms += 100; return n === 1 ? new ModelThrottledError('slow down') : undefined; });
+  const retryStrategy = new DefaultModelRetryStrategy({ backoff: { nextDelay: () => { ms += 4_000; return 0; } } });
+  const ep = episode('agent');
+  await runAgent(ep, new Agent({ model, printer: false, retryStrategy }), one, rigWith(), still);
+  assert.equal(ms, 4_500, 'one failed request, one pause, four answers');
+  assert.deepEqual([ep.call_latencies_ms, ep.decide_s, ep.throttles], [Array(5).fill(100), 0.5, 1]);
+});
 
 test('policy: placing a table is checked from the spots around the body, without asking the server', async () => {
   const body = busyBody();

@@ -233,6 +233,27 @@ Every arm is told its budget and what it has used. Rows record `action_budget`,
 `cap_hit` keeps v3's values: `steps` for either count cap, or `wall`. `steps`
 keeps v3's meaning and is not a budget.
 
+### What the latency numbers cover
+
+One set of calls for both arm kinds: every model request sent, timed from when it
+goes out until it is answered, fails or is cancelled (by the deadline, or by proof
+that the goal was already met).
+
+- `call_latencies_ms` has one entry per request, `model_calls` is their number,
+  `decide_s` their sum, and `latency_p50_ms` / `latency_p95_ms` are taken over all
+  of them. A cancelled or failed request is therefore in the percentiles with the
+  time it took to end, which is not the time an answer would have taken.
+- A request cancelled before it was sent is in none of them. Each SDK throttle
+  retry is a request of its own; the pause before it is not counted.
+- The model-call budget is separate: it charges answered requests only, so
+  `model_calls` can be higher than what was charged.
+- `server_latency_p50_ms` is what a self-hosted decider reports with its answers, so
+  it covers answered requests only.
+- v3 and `sdk-native-v1` policy rows left failed requests out of `decide_s` and the
+  percentiles, and `sdk-native-v1` left out cancelled ones too. Their agent rows had
+  both, and `sdk-native-v1` agent rows also the pause before a throttle retry. Where
+  every request was answered there is no difference.
+
 What "reproducible reset" covers: every episode starts from a new container
 with the same resolved image digest, game version and seed, a world on tmpfs, a
 fresh `MEMORY_DIR` and a fresh process. Before writing `run.json`, the parent

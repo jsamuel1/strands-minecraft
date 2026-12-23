@@ -12,13 +12,13 @@
  * and only the end of the episode, after `loop_s` is taken, waits for the rest.
  * The agent arm gets at most 4 model calls per step, as v3.
  */
-import { Agent, AfterModelCallEvent, AfterToolsEvent, BeforeModelCallEvent, type DecisionModel, type Model, type ToolList } from '@strands-agents/sdk';
+import { Agent, AfterModelCallEvent, AfterToolsEvent, type DecisionModel, type Model, type ToolList } from '@strands-agents/sdk';
 import type { Body } from './body.js';
 import type { Task } from './tasks.js';
 import { GoalWatch } from './goal.js';
 import { budgetedModel, CALLS_PER_STEP, EpisodeBudget, limitsFor } from './budget.js';
 import { PolicyBrain, type ContextProfile } from './policy.js';
-import { decisionRow, pct, recordLimits, type Episode } from './episode.js';
+import { decisionRow, pct, recordCalls, recordLimits, recordProviderError, type Episode } from './episode.js';
 
 export interface Clock { now(): number }
 export const realClock: Clock = { now: () => performance.now() / 1000 };
@@ -58,7 +58,7 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
   ep.history_steps_budget = shared.historySteps;
   ep.context_profile = { ...shared };
   ep.option_rendering = brain.rendering;
-  const lat: number[] = [];
+  const sentMs: number[] = [];
   const srv: number[] = [];
   const t0 = clock.now();
   const goal = new GoalWatch(task, body, () => clock.now() - t0);
@@ -75,7 +75,7 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
       budget.bindDeadline(signal, late);
       const d = await brain.step(signal, late);
       if (d.asked) {
-        ep.model_calls += 1;
+        sentMs.push(d.latencyMs);
         budget.checkState(d.stateChars + d.optionChars);
       }
       if (d.timedOut && d.error !== null) {
@@ -83,13 +83,9 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
         // Keep decision evidence, but do not blame the model or consume a body step.
       } else if (d.action === 'error' && d.error) {
         terminalFailure = true;
-        const name = d.error.split(':')[0];
-        ep.provider_errors[name] = (ep.provider_errors[name] ?? 0) + 1;
-        ep.error_samples[name] ??= d.error.slice(0, 300);
-        if (/Throttl|RateLimit/.test(d.error)) ep.throttles += 1;
+        recordProviderError(ep, d.error.split(':')[0], d.error);
       } else {
         budget.modelCalls += 1;
-        lat.push(d.latencyMs);
         if (d.serverLatencyMs !== null) srv.push(d.serverLatencyMs);
         if (d.modelId && !ep.answering_models.includes(d.modelId)) ep.answering_models.push(d.modelId);
       }
@@ -109,29 +105,33 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
     // The last step may have ended without a check, and answers may still be on their way.
     await goal.settle();
   } finally { goal.stop(); }
-  ep.decide_s = +(lat.reduce((a, b) => a + b, 0) / 1000).toFixed(2);
-  ep.latency_p50_ms = pct(lat, 50);
-  ep.latency_p95_ms = pct(lat, 95);
+  recordCalls(ep, sentMs);
   ep.server_latency_p50_ms = pct(srv, 50);
   closeEpisode(ep, budget, goal, terminalFailure);
 }
 
-/** Per-model-call latency and errors from the SDK's own hooks: exact, never estimated. */
-export function instrumentAgent(agent: Agent): { latencies: number[]; errors: Record<string, number>; samples: Record<string, string> } {
-  const out = { latencies: [] as number[], errors: {} as Record<string, number>, samples: {} as Record<string, string> };
-  let started = 0;
-  agent.addHook(BeforeModelCallEvent, () => { started = performance.now(); });
-  agent.addHook(AfterModelCallEvent, (e) => {
-    out.latencies.push(+(performance.now() - started).toFixed(1));
-    // External episode cancellation passes through this hook as an error event,
-    // but it is wall-budget exhaustion, not a provider failure.
-    if (e.error && !e.agent.cancelSignal.aborted) {
-      const n = e.error.name || 'Error';
-      out.errors[n] = (out.errors[n] ?? 0) + 1;
-      out.samples[n] ??= e.error.message.slice(0, 300);
-    }
+/**
+ * Time every request the agent sends and count the ones its provider failed.
+ * A request is timed from where it goes out to where its stream ends, so the
+ * SDK's pause before a throttle retry is not in it. A stream cancelled between two
+ * events is simply dropped and never ends; the SDK's After hook closes that one.
+ */
+function instrumentAgent(ep: Episode, agent: Agent, budget: EpisodeBudget): number[] {
+  const sentMs: number[] = [];
+  let end = () => {};
+  agent.model = budgetedModel(agent.model, budget, () => {
+    const sentAt = performance.now();
+    let open = true;
+    end = () => { if (open) sentMs.push(performance.now() - sentAt); open = false; };
+    return end;
   });
-  return out;
+  agent.addHook(AfterModelCallEvent, (e) => {
+    end();
+    // External episode cancellation passes through this hook as an error event,
+    // but it is not a provider failure.
+    if (e.error && !e.agent.cancelSignal.aborted) recordProviderError(ep, e.error.name || 'Error', e.error.message);
+  });
+  return sentMs;
 }
 
 export const AGENT_FIRST_PROMPT = (goal: string) =>
@@ -142,10 +142,9 @@ export const AGENT_FIRST_PROMPT = (goal: string) =>
 export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body & { digest?: () => string }, clock: Clock = realClock, opts: { timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
   const timeoutSignal = opts.timeoutSignal ?? AbortSignal.timeout;
   const budget = openBudget(ep, task, body);
-  agent.model = budgetedModel(agent.model, budget);
   // Once the actions are spent, end the turn after its tools instead of buying another model call.
   agent.addHook(AfterToolsEvent, (e) => { if (budget.exhausted() === 'actions') e.endTurn = 'Action budget exhausted.'; });
-  const stats = instrumentAgent(agent);
+  const sentMs = instrumentAgent(ep, agent, budget);
   let terminalFailure = false;
   const t0 = clock.now();
   const goal = new GoalWatch(task, body, () => clock.now() - t0);
@@ -199,16 +198,7 @@ export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body
   // A model/provider failure is neither a step nor wall-cap hit. The error
   // sample/provider counter carries that terminal cause.
   closeEpisode(ep, budget, goal, terminalFailure);
-  ep.model_calls = stats.latencies.length;
-  ep.call_latencies_ms = stats.latencies;
-  ep.decide_s = +(stats.latencies.reduce((a, b) => a + b, 0) / 1000).toFixed(2);
-  ep.latency_p50_ms = pct(stats.latencies, 50);
-  ep.latency_p95_ms = pct(stats.latencies, 95);
-  for (const [n, c] of Object.entries(stats.errors)) {
-    ep.provider_errors[n] = (ep.provider_errors[n] ?? 0) + c;
-    if (/Throttl/.test(n)) ep.throttles += c;
-  }
-  Object.assign(ep.error_samples, Object.fromEntries(Object.entries(stats.samples).filter(([k]) => !(k in ep.error_samples))));
+  recordCalls(ep, sentMs);
 }
 
 /** The agent arm: an SDK Agent with the body's tools, the upstream system prompt, one model. */

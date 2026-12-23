@@ -254,15 +254,17 @@ export function fitMessages(messages: Message[], cap: number): Message[] {
   return fitted;
 }
 
-/** The agent's model with the shared state cap on every request and every answer charged. */
-export function budgetedModel(model: Model, budget: EpisodeBudget): Model {
+/** The agent's model with the shared state cap on every request and every answer charged. `onSend` runs as each request goes out; what it returns runs when the request ends. */
+export function budgetedModel(model: Model, budget: EpisodeBudget, onSend: () => () => void = () => () => {}): Model {
   return new Proxy(model, {
     get(obj, prop) {
       if (prop === 'stream') {
         return async function* (messages: Message[], options?: StreamOptions) {
           const fitted = fitMessages(messages, budget.limits.stateChars);
           budget.checkState(messageChars(fitted));
-          yield* obj.stream(fitted, options);
+          options?.cancelSignal?.throwIfAborted(); // cancelled before it was sent: not a call, as for a policy arm
+          const ended = onSend();
+          try { yield* obj.stream(fitted, options); } finally { ended(); }
           budget.modelCalls += 1;
         };
       }
