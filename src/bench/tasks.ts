@@ -1,6 +1,11 @@
 /**
- * The fixed task suite — the same five goals, budgets and checks as v3
- * (brain/src/mcbench/tasks.py on feat/bench-v3), so rows are comparable.
+ * The fixed task suite — v3's five goals, setups and wall caps
+ * (brain/src/mcbench/tasks.py on feat/bench-v3). Two checks are stricter about
+ * evidence than v3's, so those rows are not directly comparable with it:
+ *   - wood_tools reads what the server says the player crafted. v3 accepted any
+ *     table that came within reach, including one already in the world.
+ *   - night accepts the first clock read of the morning. v3 needed a read in the
+ *     first 1,000 ticks (50 s), so a long step could miss a survived night.
  *
  * Every goal is VERIFIED FROM BODY STATE by code, never from the model's
  * say-so. `check(state) → [done, progress]` reads the harness's world snapshot.
@@ -11,9 +16,9 @@ export interface BodyState {
   timeOfDay: number | null;
   counters: { deaths: number };
   /** Harness marks (world truth the harness measured, never the model). */
-  _placedTable?: boolean;
+  _crafted?: Record<string, number>;
   _passedNight?: boolean;
-  /** Previous sampled day clock, used to prove a night→day wrap even when one long turn spans it. */
+  /** Last day clock that was read. */
   _lastTimeOfDay?: number;
 }
 
@@ -41,10 +46,11 @@ export const countIron = (s: BodyState) => sum(s, (n) => ['raw_iron', 'iron_ore'
 const ratio = (n: number, of: number): [boolean, number] => [n >= of, +Math.min(1, n / of).toFixed(3)];
 
 function woodTools(s: BodyState): [boolean, number] {
-  const inv = s.inv ?? {};
-  // A PLACED table counts: crafting the pickaxe needs the table in the world, not in the bag.
-  const table = (inv.crafting_table ?? 0) > 0 || !!s._placedTable;
-  const pick = (inv.wooden_pickaxe ?? 0) > 0 || (inv.stone_pickaxe ?? 0) > 0;
+  // The goal is to CRAFT both. A table or pickaxe that was found does not count,
+  // and one that was made still does after it is placed, lost or worn out.
+  const made = s._crafted ?? {};
+  const table = (made.crafting_table ?? 0) > 0;
+  const pick = (made.wooden_pickaxe ?? 0) > 0 || (made.stone_pickaxe ?? 0) > 0;
   return [table && pick, +((table ? 0.5 : Math.min(0.4, countLogs(s) / 10)) + (pick ? 0.5 : 0)).toFixed(3)];
 }
 
@@ -67,22 +73,25 @@ export const SUITE: readonly Task[] = [
 
 export const TASKS: Readonly<Record<string, Task>> = Object.freeze(Object.fromEntries(SUITE.map((t) => [t.id, t])));
 
-/** Harness marks from world truth: placed table, night passed. Mutates `marks`; pure over its inputs. */
+/** Night runs to tick 24000 and the clock then restarts at 0. */
+const NIGHTFALL = 12_000;
+const MORNING_END = 6_000;
+
+export interface Marks { passedNight?: boolean; lastTimeOfDay?: number }
+
+/** Harness marks from world truth: items crafted, night passed. Mutates `marks`; pure over its inputs. */
 export function applyMarks(
-  s: Omit<BodyState, '_placedTable' | '_passedNight' | '_lastTimeOfDay'>,
-  marks: { tablesAtStart?: number; placedTable?: boolean; sawNight?: boolean; passedNight?: boolean; lastTimeOfDay?: number },
-  tablesNear: number,
+  s: Omit<BodyState, '_crafted' | '_passedNight' | '_lastTimeOfDay'>,
+  marks: Marks,
+  crafted: Record<string, number>,
 ): BodyState {
-  if (marks.tablesAtStart === undefined) marks.tablesAtStart = tablesNear;
-  else if (!marks.placedTable && tablesNear > marks.tablesAtStart) marks.placedTable = true;
   const t = s.timeOfDay;
   // Only a clock that was read can prove night or dawn. A missing sample changes
-  // nothing, so the wrap is judged against the last tick actually seen.
+  // nothing. Reads can be far apart (one long step), so any morning tick after a
+  // night tick proves the clock went round; the wall cap ends well before noon.
   if (typeof t === 'number' && Number.isFinite(t)) {
-    const wrapped = marks.lastTimeOfDay !== undefined && marks.lastTimeOfDay >= 12000 && t < 1000;
-    if (t >= 13000 || wrapped) marks.sawNight = true;
-    if (wrapped || (marks.sawNight && t >= 0 && t < 1000)) marks.passedNight = true;
+    if (marks.lastTimeOfDay !== undefined && marks.lastTimeOfDay >= NIGHTFALL && t < MORNING_END) marks.passedNight = true;
     marks.lastTimeOfDay = t;
   }
-  return { ...s, _placedTable: !!marks.placedTable, _passedNight: !!marks.passedNight, _lastTimeOfDay: marks.lastTimeOfDay };
+  return { ...s, _crafted: crafted, _passedNight: !!marks.passedNight, _lastTimeOfDay: marks.lastTimeOfDay };
 }

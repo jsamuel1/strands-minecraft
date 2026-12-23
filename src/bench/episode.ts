@@ -51,9 +51,10 @@ export interface Episode {
   /** Shared caps, null = uncapped, and what the episode used of them (budget.ts). */
   action_budget: number | null;
   model_call_budget: number | null;
+  wall_budget_s: number | null;
   actions_used: number | null;
   actions_refused: number | null;
-  /** Largest state any request carried, in the unit of state_chars_budget. */
+  /** Largest state any request carried (policy: with its options), in the unit of state_chars_budget. */
   state_chars_max: number | null;
   loop_s: number | null;
   decide_s: number | null;
@@ -81,7 +82,7 @@ export function newEpisode(p: Pick<Episode, 'run_id' | 'arm' | 'kind' | 'model_l
     deaths: 0, tokens_in: 0, tokens_out: 0, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: null,
     latency_p50_ms: null, latency_p95_ms: null, server_latency_p50_ms: null, provider_errors: {}, error_samples: {},
     instance_type: null, throttles: 0, answering_models: [], final_inventory: {}, actions: [], decisions: [], error: null,
-    cap_hit: null, budget_hit: null, action_budget: null, model_call_budget: null, actions_used: null, actions_refused: null, state_chars_max: null, loop_s: null, decide_s: null, call_latencies_ms: [], state_chars_budget: null, history_steps_budget: null,
+    cap_hit: null, budget_hit: null, action_budget: null, model_call_budget: null, wall_budget_s: null, actions_used: null, actions_refused: null, state_chars_max: null, loop_s: null, decide_s: null, call_latencies_ms: [], state_chars_budget: null, history_steps_budget: null,
     context_profile: {}, harness: HARNESS, option_rendering: null, setup_s: null, mc_image: null,
   };
 }
@@ -103,7 +104,7 @@ export function decisionRow(d: Decision): Record<string, unknown> {
   return {
     step: d.step, action: d.action, verdict: d.verdict, check: d.check, reason: d.reason, transport_ok: d.transportOk,
     last_step_p: d.lastStepP, conf: d.confidence, top: d.top, ms: d.latencyMs, server_ms: d.serverLatencyMs,
-    options: d.options, state_chars: d.stateChars, outcome: (d.outcome || d.error || '').slice(0, 400), request: d.request,
+    options: d.options, state_chars: d.stateChars, option_chars: d.optionChars, outcome: (d.outcome || d.error || '').slice(0, 400), request: d.request,
     prob_sum: d.probabilitySum,
   };
 }

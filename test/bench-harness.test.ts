@@ -9,17 +9,17 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DecisionModel, FunctionTool, Model, ModelError, type DecisionCallOptions, type DecisionInput, type DecisionResult, type Question, type StreamOptions, type Message } from '@strands-agents/sdk';
-import type { Body, BodyEvent, BodySnapshot, ToolOutcome, Vec } from '../src/bench/body.js';
+import type { Body, BodyEvent, BodySnapshot, PlayerStats, ToolOutcome, Vec } from '../src/bench/body.js';
 import { toOutcome } from '../src/bench/body.js';
 import { candidates, decisionState, dropEmpty, buildQuestions, PolicyBrain, PROFILES, stepOutcome, cleanOutcome, formatEvents, boxPlan, type Observation, type Step } from '../src/bench/policy.js';
 import { checkAction, toolReason, type Snapshot } from '../src/bench/verify.js';
 import { pyJson, type EpisodeBudget } from '../src/bench/budget.js';
 import { SUITE, TASKS, UNCAPPED_STEPS, applyMarks } from '../src/bench/tasks.js';
-import { runPolicy, runAgent, buildAgent, type Clock } from '../src/bench/loops.js';
+import { goalState, runPolicy, runAgent, buildAgent, type Clock } from '../src/bench/loops.js';
 import { BENCH_BODY_ENV } from '../src/bench/runner.js';
 import { countingTools } from '../src/bench/rig.js';
 import { newEpisode, pct } from '../src/bench/episode.js';
-import { table } from '../src/bench/report.js';
+import { loadRun, table } from '../src/bench/report.js';
 import { resolveOut, createFreshRunOutput, prepareRunOutput, parseArgs, buildRunManifest, episodeEnv } from '../src/bench/cli.js';
 import { dockerRunArgs, World } from '../src/bench/world.js';
 import { SelfHostedDecisionModel } from '../src/bench/decider.js';
@@ -36,6 +36,8 @@ class FakeBody implements Body {
   events: BodyEvent[] = [];
   busy: boolean[] = [];
   budget: EpisodeBudget | null = null;
+  /** What the server says this player crafted and placed. */
+  server: PlayerStats = { crafted: {}, placed: {} };
   /** dig_vein reports success text but the world can be told to give nothing (a "transport ok, no effect" case). */
   digGives = 5;
 
@@ -63,6 +65,7 @@ class FakeBody implements Body {
   }
   blocks(ps: Vec[]) { return ps.map((p) => ({ ...p, name: 'air', solid: false })); }
   drainEvents() { const e = this.events; this.events = []; return e; }
+  async stats() { return structuredClone(this.server); }
   setBusy(b: boolean) { this.busy.push(b); }
   setBudget(b: EpisodeBudget) { this.budget = b; }
 }
@@ -89,7 +92,7 @@ function obs(body: FakeBody, extra: Partial<Observation> = {}): Observation {
   return { state: body.state(), trees: body.trees, stone: [], coal: [], iron: [], tables: [], furnaces: [], entities: [], drops: 0, standingOn: 'grass_block', events: [], ...extra };
 }
 
-const snap = (o: Partial<Snapshot> = {}): Snapshot => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, food: 20, tablesNear: 0, hostiles: {}, solid: new Set(), t: 0, ...o });
+const snap = (o: Partial<Snapshot> = {}): Snapshot => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, food: 20, tablesNear: 0, tablesPlaced: 0, hostiles: {}, solid: new Set(), t: 0, ...o });
 
 // ── verdicts come from the world ─────────────────────────────────────────────
 
@@ -117,7 +120,9 @@ test('verdict: shelter sealed = every plan position solid, whatever fills it; pa
 test('verdict: craft, table, explore, eat, wait and unknown actions', () => {
   assert.equal(checkAction('craft_wooden_pickaxe', {}, snap(), snap({ inv: { wooden_pickaxe: 1 } })).verdict, 'done');
   assert.equal(checkAction('craft_wooden_pickaxe', {}, snap(), snap(), 'Missing materials: 2 sticks').reason, 'Missing materials: 2 sticks');
-  assert.equal(checkAction('place_crafting_table', {}, snap({ tablesNear: 0 }), snap({ tablesNear: 1 })).verdict, 'done');
+  assert.equal(checkAction('place_crafting_table', {}, snap(), snap({ tablesNear: 1, tablesPlaced: 1 })).verdict, 'done');
+  assert.equal(checkAction('place_crafting_table', {}, snap(), snap({ tablesNear: 1 })).verdict, 'no_effect', 'a table that was already there is not one you placed');
+  assert.equal(checkAction('walk_to_table', {}, snap(), snap({ tablesNear: 1 })).verdict, 'done', 'being in reach is what walking there is for');
   assert.equal(checkAction('explore_north', { minMove: 8 }, snap(), snap({ pos: { x: 0, y: 64, z: -5 } })).verdict, 'no_effect');
   assert.equal(checkAction('eat', {}, snap({ food: 10 }), snap({ food: 14 })).verdict, 'done');
   assert.equal(checkAction('wait', {}, snap(), snap()).verdict, 'waited');
@@ -243,7 +248,7 @@ test('policy episode: the wall-clock cap binds before the next decision', async 
   const model = new ScriptedModel(() => { clock.t += 100; return 'fell_tree_0'; });
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
   await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, {}, clock, { wait: noWait });
-  assert.equal(ep.steps, 5, '420 s cap: steps start at 0,100,200,300,400; 500 ≥ 420 stops');
+  assert.deepEqual([ep.model_calls, ep.steps], [5, 4], '420 s cap: the fifth answer, asked at 400, arrives at 500 and must not act');
   assert.equal(ep.cap_hit, 'wall');
 });
 
@@ -482,34 +487,58 @@ test('agent episode: a terminal model failure is recorded once and stops before 
 test('task suite is v3\'s: ids, step caps and wall caps', () => {
   assert.deepEqual(SUITE.map((t) => [t.id, t.maxSteps, t.maxWallS]), [['logs16', 20, 420], ['wood_tools', 24, 480], ['cobble8', 32, 600], ['iron1', 48, 900], ['night', UNCAPPED_STEPS, 660]]);
   assert.deepEqual(TASKS.night.setup, ['time set 12500', 'difficulty easy']);
-  const m = {};
-  assert.equal(applyMarks({ inv: { wooden_pickaxe: 1 }, timeOfDay: 1000, counters: { deaths: 0 } }, m, 1)._placedTable, false, 'a table present at the start does not count');
-  assert.equal(applyMarks({ inv: { wooden_pickaxe: 1 }, timeOfDay: 1000, counters: { deaths: 0 } }, m, 2)._placedTable, true);
-  assert.deepEqual(TASKS.wood_tools.check(applyMarks({ inv: { wooden_pickaxe: 1 }, timeOfDay: 1000, counters: { deaths: 0 } }, m, 2)), [true, 1]);
   const n = {};
-  applyMarks({ inv: {}, timeOfDay: 14000, counters: { deaths: 0 } }, n, 0);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 0 } }, n, 0))[0], true);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 1 } }, n, 0))[0], false);
+  applyMarks({ inv: {}, timeOfDay: 14000, counters: { deaths: 0 } }, n, {});
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 0 } }, n, {}))[0], true);
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 1 } }, n, {}))[0], false);
   const longTurn = {};
-  applyMarks({ inv: {}, timeOfDay: 12500, counters: { deaths: 0 } }, longTurn, 0);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 999, counters: { deaths: 0 } }, longTurn, 0))[0], true,
+  applyMarks({ inv: {}, timeOfDay: 12500, counters: { deaths: 0 } }, longTurn, {});
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 999, counters: { deaths: 0 } }, longTurn, {}))[0], true,
     'one long turn spanning dusk through clock wrap still proves night passed');
   const day = (timeOfDay: number | null) => ({ inv: {}, timeOfDay, counters: { deaths: 0 } });
   const gap = {};
-  applyMarks(day(18000), gap, 0);
-  const missing = TASKS.night.check(applyMarks(day(null), gap, 0));
+  applyMarks(day(18000), gap, {});
+  const missing = TASKS.night.check(applyMarks(day(null), gap, {}));
   assert.equal(missing[0], false, 'a missing clock is not dawn');
   assert.equal(missing[1], 0.5, 'progress holds at the last tick seen');
-  assert.equal(TASKS.night.check(applyMarks(day(23900), gap, 0))[0], false, 'still night after the gap');
-  applyMarks(day(null), gap, 0);
-  assert.deepEqual(TASKS.night.check(applyMarks(day(200), gap, 0)), [true, 1], 'a real wrap after a gap counts');
+  assert.equal(TASKS.night.check(applyMarks(day(23900), gap, {}))[0], false, 'still night after the gap');
+  applyMarks(day(null), gap, {});
+  assert.deepEqual(TASKS.night.check(applyMarks(day(200), gap, {})), [true, 1], 'a real wrap after a gap counts');
+  for (const morning of [1200, 1700]) {
+    const late = {};
+    applyMarks(day(18000), late, {});
+    assert.deepEqual(TASKS.night.check(applyMarks(day(morning), late, {})), [true, 1], `first morning read at ${morning} still proves the night passed`);
+  }
+  const dusk = {};
+  applyMarks(day(12001), dusk, {});
+  assert.equal(TASKS.night.check(applyMarks(day(11999), dusk, {}))[0], false, 'clock jitter at nightfall is not a morning');
   const neverRead = {};
-  applyMarks(day(null), neverRead, 0);
-  assert.equal(TASKS.night.check(applyMarks(day(500), neverRead, 0))[0], false, 'morning alone, with no night seen, proves nothing');
+  applyMarks(day(null), neverRead, {});
+  assert.equal(TASKS.night.check(applyMarks(day(500), neverRead, {}))[0], false, 'morning alone, with no night seen, proves nothing');
   const backwardsJitter = {};
-  applyMarks({ inv: {}, timeOfDay: 5000, counters: { deaths: 0 } }, backwardsJitter, 0);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 4999, counters: { deaths: 0 } }, backwardsJitter, 0))[0], false,
+  applyMarks({ inv: {}, timeOfDay: 5000, counters: { deaths: 0 } }, backwardsJitter, {});
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 4999, counters: { deaths: 0 } }, backwardsJitter, {}))[0], false,
     'a small backwards clock adjustment is not a night wrap');
+});
+
+test('wood_tools: only what the server says this player crafted counts', async () => {
+  const b = new FakeBody();
+  const check = async () => TASKS.wood_tools.check(await goalState(b, {}));
+  b.inv = { wooden_pickaxe: 1 };
+  b.server.crafted = { wooden_pickaxe: 1 };
+  await check();
+  b.tables = 1;
+  assert.deepEqual(await check(), [false, 0.5], 'walking up to an existing table is not crafting one');
+  b.inv.crafting_table = 1;
+  assert.equal((await check())[0], false, 'nor is picking one up');
+  b.server.placed = { crafting_table: 1 };
+  assert.equal((await check())[0], false, 'nor is placing one that was found');
+  b.server.crafted.crafting_table = 1;
+  b.inv = {};
+  assert.deepEqual(await check(), [true, 1], 'made is made, wherever the items are now');
+  b.server.crafted = {};
+  b.inv = { crafting_table: 1, wooden_pickaxe: 1 };
+  assert.equal((await check())[0], false, 'found tools do not satisfy a crafting goal');
 });
 
 test('reset is reproducible: fixed image tag, version, seed, tmpfs world, localhost-only ports', () => {
@@ -531,19 +560,51 @@ test('pct matches Python statistics.quantiles(method="inclusive")', () => {
   assert.equal(pct([10, 20, 30, 40, 50], 95), 48);
 });
 
+const reportRow = (o: Record<string, unknown>) => ({ _run: 'r', arm: 'decider', task: 'logs16', harness: 'sdk-native-v1', brain_commit: 'abc', strands_sdk: '1.24.0', success: true, error: null, model_calls: 4, decide_s: 1, loop_s: 50, cap_hit: null, ...o });
+const V2 = { harness: 'sdk-native-v2', action_budget: 80, model_call_budget: 80, state_chars_budget: 7500, wall_budget_s: 420, actions_used: 10 };
+
 test('report: median (min–max), budget stars, infra kept out of fail', () => {
-  const row = (o: Record<string, unknown>) => ({ _run: 'r', arm: 'decider', task: 'logs16', harness: 'sdk-native-v1', brain_commit: 'abc', strands_sdk: '1.24.0', success: true, error: null, model_calls: 4, decide_s: 1, loop_s: 50, cap_hit: null, ...o });
-  const t = table([row({}), row({ success: false, model_calls: 20, loop_s: 100, cap_hit: 'steps' }), row({ error: 'docker: boom' })]);
-  assert.match(t, /\| decider \| r \| logs16 \| 3 \| 1 \| 1\+1 infra \| 12 \(4–20\*\) \| – \| 1\.0 \(1\.0–1\.0\) \| 75 \(50–100\) \| 1\.3% \|/);
+  const t = table([reportRow({}), reportRow({ success: false, model_calls: 20, loop_s: 100, cap_hit: 'steps' }), reportRow({ error: 'docker: boom' })]);
+  assert.match(t, /\| decider \| r \| sdk-native-v1 \| logs16 \| 3 \| 1 \| 1\+1 infra \| 12 \(4–20\*\) \| – \| 1\.0 \(1\.0–1\.0\) \| 75 \(50–100\) \| 1\.3% \|/);
   assert.match(t, /Harness: sdk-native-v1@abc sdk 1\.24\.0/);
-  assert.match(t, /did not have equal budgets/, 'v1 step caps are not presented as one budget');
-  const v2 = (o: Record<string, unknown>) => row({ harness: 'sdk-native-v2', action_budget: 80, state_chars_budget: 7500, actions_used: 10, ...o });
-  const u = table([v2({}), v2({ success: false, model_calls: 30, actions_used: 80, cap_hit: 'steps', budget_hit: 'actions' })]);
+  assert.match(t, /- r \(sdk-native-v1\) logs16: not recorded/, 'no budget is invented for a row that has none');
+  assert.match(t, /did not have equal budgets/);
+  const u = table([reportRow(V2), reportRow({ ...V2, success: false, model_calls: 30, actions_used: 80, cap_hit: 'steps', budget_hit: 'actions' })]);
   assert.match(u, /\| 17 \(4–30\) \| 45 \(10–80\*\) \|/, 'the star is on the budget that ran out');
-  assert.match(u, /the same for every arm .*logs16 80\/80\/420s.*night ∞\/∞\/660s\. State per request: 7500 chars/);
+  assert.match(u, /- r \(sdk-native-v2\) logs16: 80 actions, 80 model calls, 7500 state chars, 420 s/);
   assert.doesNotMatch(u, /did not have equal budgets/);
-  const sparse = table([{ _run: 'r', arm: 'decider', task: 'night', success: false, error: 'episode process exited SIGKILL without a row', harness: 'sdk-native-v1' }]);
-  assert.match(sparse, /\| decider \| r \| night \| 1 \| 0 \| 0\+1 infra \| – \| – \| – \| – \| – \|/, 'a lost episode is shown, never dropped');
+  const sparse = table([reportRow({ task: 'night', success: false, error: 'episode process exited SIGKILL without a row' })]);
+  assert.match(sparse, /\| decider \| r \| sdk-native-v1 \| night \| 1 \| 0 \| 0\+1 infra \| – \| – \| – \| – \| – \|/, 'a lost episode is shown, never dropped');
+});
+
+test('report: runs that share a directory name, a harness or a budget are never pooled', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mcbench-report-'));
+  const write = (dir: string, rows: object[], manifest?: object) => {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, dir, 'episodes.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n'));
+    if (manifest) writeFileSync(join(root, dir, 'run.json'), JSON.stringify(manifest));
+    return loadRun(join(root, dir));
+  };
+  const plain = (o: object) => { const { _run, ...rest } = reportRow(o as Record<string, unknown>); return rest; };
+  try {
+    const t = table([
+      ...write('old/smoke', [plain({})], { task_budgets: { logs16: { steps: 20, wall_s: 420 } } }),
+      ...write('new/smoke', [plain(V2), plain({ ...V2, state_chars_budget: 9000 })]),
+      ...write('again/smoke', [plain(V2)]),
+    ]);
+    const lines = t.split('\n').filter((l) => l.startsWith('| decider'));
+    assert.deepEqual(lines.map((l) => l.split(' | ').slice(1, 5)), [
+      ['old/smoke', 'sdk-native-v1', 'logs16', '1'],
+      ['new/smoke', 'sdk-native-v2', 'logs16', '1'],
+      ['new/smoke', 'sdk-native-v2', 'logs16', '1'],
+      ['again/smoke', 'sdk-native-v2', 'logs16', '1'],
+    ]);
+    assert.match(lines[1], /\| 10 \(10–10\) \|/, 'v2 action counts are shown');
+    assert.match(t, /- old\/smoke \(sdk-native-v1\) logs16: 20 steps, 420 s/, 'budgets come from the run, not from today\'s defaults');
+    assert.match(t, /- new\/smoke \(sdk-native-v2\) logs16: 80 actions, 80 model calls, 9000 state chars, 420 s/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('results guard: new results only under bench-results/sdk-native; v3 results and existing run dirs are refused', () => {

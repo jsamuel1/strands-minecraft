@@ -194,7 +194,9 @@ async function runCmd(flags: Record<string, string>) {
       const rows = existsSync(join(out, 'episodes.jsonl')) ? readFileSync(join(out, 'episodes.jsonl'), 'utf8') : '';
       const wrote = rows.split('\n').some((l) => { try { const x = JSON.parse(l); return x.arm === arm && x.task === task && x.episode === i; } catch { return false; } });
       if (!wrote) {
-        appendFileSync(join(out, 'episodes.jsonl'), `${JSON.stringify({ run_id: runId, arm, task, episode: i, harness: HARNESS, success: false, error: `episode process exited ${r.status ?? r.signal} without a row`, started_at: new Date().toISOString() })}\n`);
+        const l = limitsFor(TASKS[task]);
+        const budgets = { action_budget: l.actions, model_call_budget: l.modelCalls, state_chars_budget: l.stateChars, wall_budget_s: l.wallS };
+        appendFileSync(join(out, 'episodes.jsonl'), `${JSON.stringify({ run_id: runId, arm, task, episode: i, harness: HARNESS, ...budgets, success: false, error: `episode process exited ${r.status ?? r.signal} without a row`, started_at: new Date().toISOString() })}\n`);
       }
     }
   }

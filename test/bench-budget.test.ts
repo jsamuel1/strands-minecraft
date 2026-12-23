@@ -12,8 +12,10 @@ import {
 import { FakeWorld, fakeBot } from './fake-bot.js';
 import { budgetTools, budgetedModel, EpisodeBudget, fitMessages, limitsFor, messageChars, pyJson, READ_ONLY_TOOLS, stateCharsCap } from '../src/bench/budget.js';
 import { buildAgent, runAgent, runPolicy } from '../src/bench/loops.js';
-import { Rig, type MountedTool } from '../src/bench/rig.js';
-import { decisionState, PROFILES, type Observation } from '../src/bench/policy.js';
+import { applyStatistics, Rig, type MountedTool } from '../src/bench/rig.js';
+import { decisionState, INSTRUCTION, PolicyBrain, PROFILES, sleep, type Observation } from '../src/bench/policy.js';
+import { SelfHostedDecisionModel } from '../src/bench/decider.js';
+import type { Body } from '../src/bench/body.js';
 import { TASKS } from '../src/bench/tasks.js';
 import { newEpisode } from '../src/bench/episode.js';
 import type { LiveBody } from '../src/body.js';
@@ -67,7 +69,7 @@ test('limits: both arm kinds derive one budget from the task; night is uncapped 
   assert.equal(PROFILES.decider.stateChars, PROFILES.jev.stateChars);
   assert.equal(PROFILES.decider.historySteps, PROFILES.jev.historySteps);
   assert.equal(stateCharsCap({ BENCH_STATE_CHARS: '9000' }), 9000);
-  assert.throws(() => stateCharsCap({ BENCH_STATE_CHARS: 'lots' }), /BENCH_STATE_CHARS/);
+  for (const bad of ['lots', '1000']) assert.throws(() => stateCharsCap({ BENCH_STATE_CHARS: bad }), /BENCH_STATE_CHARS/);
 });
 
 test('every read-only name is a real tool, and every other mounted tool is charged', () => {
@@ -203,4 +205,161 @@ test('policy: an oversized state with no history is trimmed under the cap, facts
   assert.deepEqual([tight.goal, (tight.budget as { action_cap: number }).action_cap], ['Collect 16 logs', 80]);
   assert.throws(() => at(50), /cannot fit the shared 50-char cap/);
   assert.deepEqual(ob, before, 'the observation is not modified');
+});
+
+// ── options are world state, and share the cap ───────────────────────────────
+
+/** A busy scene: every list full, so the options carry many positions and counts. */
+function busyBody(): Body {
+  const at = (block: string, n: number) => ({ position: { x: 10 + n, y: 64, z: -n }, distance: 4 + n, veinSize: 5 + n, exposed: true, block });
+  const inv = { ...Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`some_long_item_name_${i}`, 64])), stone_pickaxe: 1, oak_log: 9, cobblestone: 40, beef: 1 };
+  return {
+    state: () => ({ pos: { x: 0, y: 64, z: 0 }, health: 20, food: 10, inv, foodPortions: 1, timeOfDay: 1000, isDay: true, threats: [], counters: { toolCalls: 0, toolErrors: 0, deaths: 0, reconnects: 0 } }),
+    call: async (tool, args = {}) => {
+      const name = String(args.name);
+      const data = tool === 'look_around' ? { entities: [{ name: 'zombie', distance: 9, position: { x: 9, y: 64, z: 0 } }, { name: 'cow', distance: 5, position: { x: 5, y: 64, z: 0 } }], standingOn: 'grass_block' }
+        : name.includes('oak_log') ? [at('oak_log', 1), at('oak_log', 2)] : name.includes('coal_ore') ? [at('coal_ore', 3), at('iron_ore', 4)] : name.includes('stone') ? [at('stone', 5)] : [];
+      return { ok: true, text: '', data };
+    },
+    blocks: () => [], stats: async () => ({ crafted: {}, placed: {} }), drainEvents: () => [], setBusy: () => {}, setBudget: () => {},
+  };
+}
+
+test('policy: the request on the wire, options included, is within the state cap', async () => {
+  let wire: { state: string; questions: { next_action: { criteria: Record<string, string> } } } | undefined;
+  const fetch = (async (_url: unknown, init: { body: string }) => {
+    wire = JSON.parse(init.body);
+    const ids = Object.keys(wire!.questions.next_action.criteria);
+    return new Response(JSON.stringify({ model: 'm', answers: { next_action: { type: 'choice', choice: 'wait', probabilities: Object.fromEntries(ids.map((i) => [i, i === 'wait' ? 1 : 0])), confidence: 1 } } }), { headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof globalThis.fetch;
+  const cap = 4_000;
+  const brain = new PolicyBrain(new SelfHostedDecisionModel({ baseUrl: 'http://h', fetch }), busyBody(), 'Collect 16 logs', { profile: { ...PROFILES.decider, stateChars: cap }, wait: async () => {} });
+  const d = await brain.step();
+  const options = pyJson(wire!.questions.next_action.criteria).length;
+  const state = pyJson(JSON.parse(wire!.state)).length;
+  assert.match(JSON.stringify(wire!.questions), /oak_log tree \(6 logs\) at \(11, 64, -1\)/, 'options carry world facts');
+  assert.ok(options > 1_000);
+  assert.ok(state + options <= cap, `${state} + ${options}`);
+  assert.deepEqual([d.stateChars, d.optionChars], [state, options], 'what is recorded is what was sent');
+});
+
+test('policy: options folded into the question text share the same cap', async () => {
+  let sent: { state: string; question: string } | undefined;
+  class Capture extends DecisionModel {
+    protected async _ask<const Q extends Record<string, Question>>(state: DecisionInput, q: Q, _o: DecisionCallOptions): Promise<DecisionResult<Q>> {
+      sent = { state: state as string, question: q.next_action.question };
+      return { answers: { next_action: 'wait' } as never, metadata: { latencyMs: 1 } };
+    }
+  }
+  const cap = 4_000;
+  await new PolicyBrain(new Capture(), busyBody(), 'Collect 16 logs', { profile: { ...PROFILES.jev, stateChars: cap }, wait: async () => {} }).step();
+  assert.match(sent!.question, /oak_log tree \(6 logs\)/);
+  assert.ok(pyJson(JSON.parse(sent!.state)).length + sent!.question.length - INSTRUCTION.length <= cap);
+});
+
+// ── the deadline ─────────────────────────────────────────────────────────────
+
+/** Answers every question with its first option, after `before` has run. */
+class Answers extends DecisionModel {
+  constructor(private readonly before: () => void = () => {}, private readonly pick?: string) { super(); }
+  protected async _ask<const Q extends Record<string, Question>>(_s: DecisionInput, q: Q, _o: DecisionCallOptions): Promise<DecisionResult<Q>> {
+    this.before();
+    return { answers: { next_action: this.pick ?? (q.next_action.choices as readonly string[])[0] } as never, metadata: { latencyMs: 1 } };
+  }
+}
+
+const acted = (rig: Rig) => Object.keys(rig.toolCounts).filter((n) => !READ_ONLY_TOOLS.has(n));
+
+test('policy: an answer that arrives after the deadline runs nothing', async () => {
+  const rig = rigWith();
+  const c = new AbortController();
+  const ep = episode('policy');
+  await runPolicy(ep, new Answers(() => c.abort()), PROFILES.decider, TASKS.logs16, rig, {}, still, { wait: async () => {}, timeoutSignal: () => c.signal });
+  assert.deepEqual(acted(rig), []);
+  assert.deepEqual([ep.steps, ep.actions_used, ep.actions_refused, ep.budget_hit], [0, 0, 0, 'wall']);
+  assert.deepEqual(ep.provider_errors, {});
+  assert.equal(ep.latency_p50_ms !== null, true, 'the call was answered, so its latency counts');
+  assert.match(String(ep.decisions[0].check), /after the episode wall deadline/);
+});
+
+test('policy: the clock alone stops a late answer, when the signal timer has not fired', async () => {
+  const rig = rigWith();
+  const clock = { t: 0, now() { return this.t; } };
+  await runPolicy(episode('policy'), new Answers(() => { clock.t = 421; }), PROFILES.decider, TASKS.logs16, rig, {}, clock, { wait: async () => {}, timeoutSignal: () => new AbortController().signal });
+  assert.deepEqual(acted(rig), []);
+});
+
+test('policy: a deadline between the tool calls of one action stops the rest', async () => {
+  const c = new AbortController();
+  const ran: string[] = [];
+  const body = busyBody();
+  const call = body.call.bind(body);
+  body.call = async (tool, args) => {
+    if (READ_ONLY_TOOLS.has(tool)) return call(tool, args);
+    ran.push(tool);
+    if (tool === 'dig_vein') c.abort();
+    return { ok: true, text: 'ok', data: null };
+  };
+  const ep = episode('policy');
+  await runPolicy(ep, new Answers(undefined, 'fell_tree_0'), PROFILES.decider, TASKS.logs16, body, {}, still, { wait: async () => {}, timeoutSignal: () => c.signal });
+  assert.deepEqual(ran, ['dig_vein'], 'collect_ground_items never started');
+  assert.deepEqual([ep.steps, ep.budget_hit], [1, 'wall'], 'the action that ran is still a step');
+});
+
+test('waiting stops at the deadline', async () => {
+  const c = new AbortController();
+  setTimeout(() => c.abort(), 5);
+  const t0 = Date.now();
+  await sleep(10_000, c.signal);
+  await sleep(10_000, c.signal);
+  assert.ok(Date.now() - t0 < 2_000);
+});
+
+test('a tool still running at the deadline is not waited for: rig.call and the real SDK Agent', async () => {
+  const hang = () => tool('hang', (() => new Promise(() => {})) as never);
+  const soon = () => { const c = new AbortController(); setTimeout(() => c.abort(), 20); return c.signal; };
+  const direct = rigWith([hang()]);
+  const budget = new EpisodeBudget(limitsFor(TASKS.logs16));
+  budget.bindDeadline(soon(), () => false);
+  direct.setBudget(budget);
+  const out = await direct.call('hang');
+  assert.equal(out.ok, false);
+  assert.match(out.text, /cancelled|ran out while 'hang' was running/);
+  assert.equal((await direct.call('get_status')).text.includes('episode time'), false, 'the world can still be read for the verdict');
+  assert.match((await direct.call('stop_moving')).text, /time is over|cancelled/);
+
+  const rig = rigWith([hang()]);
+  const ep = episode('agent');
+  await runAgent(ep, buildAgent(new ToolCaller([['hang']]), rig.tools, 'test'), TASKS.logs16, rig, {}, still, { timeoutSignal: soon });
+  assert.deepEqual([ep.budget_hit, ep.actions_used], ['wall', 1]);
+});
+
+// ── server statistics ────────────────────────────────────────────────────────
+
+test('statistics: crafted and placed counts are absolute, and unlisted items keep their value', () => {
+  const s = { crafted: {}, placed: {} };
+  const name = (id: number) => ({ 332: 'crafting_table', 913: 'wooden_pickaxe' })[id];
+  applyStatistics(s, { entries: [{ categoryId: 2, statisticId: 332, value: 1 }, { categoryId: 8, statisticId: 332, value: 99 }] }, name);
+  assert.deepEqual(s, { crafted: {}, placed: { crafting_table: 1 } }, 'a found table that was placed is not a crafted one');
+  applyStatistics(s, { entries: [{ categoryId: 1, statisticId: 332, value: 2 }, { categoryId: 1, statisticId: 5, value: 1 }] }, name);
+  applyStatistics(s, { entries: [] }, name);
+  assert.deepEqual(s, { crafted: { crafting_table: 2 }, placed: { crafting_table: 1 } });
+});
+
+test('rig.stats: asks the server, and an unanswered request returns the last known counts', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { bot } = fakeBot(new FakeWorld(), { position: [0, 64, 0], blockNames: ['stone'] });
+  const writes: unknown[] = [];
+  let answer = true;
+  const client = Object.assign(new EventEmitter(), {
+    write(name: string, data: unknown) { writes.push([name, data]); if (answer) setImmediate(() => client.emit('statistics', { entries: [{ categoryId: 1, statisticId: 7, value: 1 }] })); },
+  });
+  Object.assign(bot, { _client: client });
+  (bot as unknown as { registry: { items: Record<number, { name: string }> } }).registry.items[7] = { name: 'crafting_table' };
+  const rig = new Rig({ bot, onEachBot: (w: (b: unknown) => void) => w(bot), epoch: () => 0, retire: () => {} } as unknown as LiveBody, { rails: false });
+  assert.deepEqual((await rig.stats()).crafted, { crafting_table: 1 });
+  assert.deepEqual(writes, [['client_command', { actionId: 1 }]]);
+  answer = false;
+  assert.deepEqual((await rig.stats(20)).crafted, { crafting_table: 1 });
+  assert.equal(client.listenerCount('statistics'), 1, 'no listener leaks');
 });

@@ -11,7 +11,7 @@
  */
 import { Agent, AfterModelCallEvent, AfterToolsEvent, BeforeModelCallEvent, type DecisionModel, type Model, type ToolList } from '@strands-agents/sdk';
 import type { Body } from './body.js';
-import { applyMarks, type BodyState, type Task } from './tasks.js';
+import { applyMarks, type BodyState, type Marks, type Task } from './tasks.js';
 import { budgetedModel, CALLS_PER_STEP, EpisodeBudget, limitsFor } from './budget.js';
 import { PolicyBrain, type ContextProfile } from './policy.js';
 import { decisionRow, pct, type Episode } from './episode.js';
@@ -19,17 +19,13 @@ import { decisionRow, pct, type Episode } from './episode.js';
 export interface Clock { now(): number }
 export const realClock: Clock = { now: () => performance.now() / 1000 };
 
-export interface Marks { tablesAtStart?: number; placedTable?: boolean; sawNight?: boolean; passedNight?: boolean; lastTimeOfDay?: number }
+export type { Marks };
 
-async function tablesNear(body: Body): Promise<number> {
-  const o = await body.call('find_blocks', { name: 'crafting_table', maxDistance: 8, count: 4 });
-  return Array.isArray(o.data) ? o.data.length : 0;
-}
-
-/** World truth for the goal check: body state plus the harness's own marks. */
+/** World truth for the goal check: body state, the server's crafting count and the harness's own marks. */
 export async function goalState(body: Body, marks: Marks): Promise<BodyState> {
+  const { crafted } = await body.stats();
   const s = body.state();
-  return applyMarks({ inv: s.inv, timeOfDay: s.timeOfDay, counters: { deaths: s.counters.deaths } }, marks, await tablesNear(body));
+  return applyMarks({ inv: s.inv, timeOfDay: s.timeOfDay, counters: { deaths: s.counters.deaths } }, marks, crafted);
 }
 
 /** Start charging this episode: record the shared caps and hand the budget to the body. */
@@ -38,6 +34,7 @@ function openBudget(ep: Episode, task: Task, body: Body): EpisodeBudget {
   ep.action_budget = budget.limits.actions;
   ep.model_call_budget = budget.limits.modelCalls;
   ep.state_chars_budget = budget.limits.stateChars;
+  ep.wall_budget_s = budget.limits.wallS;
   body.setBudget(budget);
   return budget;
 }
@@ -52,7 +49,7 @@ function closeBudget(ep: Episode, budget: EpisodeBudget, terminalFailure: boolea
   ep.cap_hit = ep.budget_hit === 'wall' ? 'wall' : 'steps';
 }
 
-export async function runPolicy(ep: Episode, model: DecisionModel, profile: ContextProfile, task: Task, body: Body, marks: Marks, clock: Clock = realClock, brainOpts: { wait?: (ms: number) => Promise<void>; timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
+export async function runPolicy(ep: Episode, model: DecisionModel, profile: ContextProfile, task: Task, body: Body, marks: Marks, clock: Clock = realClock, brainOpts: { wait?: (ms: number, signal?: AbortSignal) => Promise<void>; timeoutSignal?: (ms: number) => AbortSignal } = {}): Promise<void> {
   const { timeoutSignal = AbortSignal.timeout, ...policyOpts } = brainOpts;
   const budget = openBudget(ep, task, body);
   const shared = { ...profile, stateChars: budget.limits.stateChars };
@@ -70,10 +67,13 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
     brain.budget = budget.view(ep.steps, used, ep.progress);
     // Bound every provider by the episode's remaining wall budget. Provider
     // defaults (or a hung custom fetch) must not let one decision overrun it.
-    const d = await brain.step(timeoutSignal(Math.max(1, Math.floor((task.maxWallS - used) * 1000))));
+    const signal = timeoutSignal(Math.max(1, Math.floor((task.maxWallS - used) * 1000)));
+    const late = () => clock.now() - t0 >= task.maxWallS;
+    budget.bindDeadline(signal, late);
+    const d = await brain.step(signal, late);
     ep.model_calls += 1;
-    budget.checkState(d.stateChars);
-    if (d.timedOut) {
+    budget.checkState(d.stateChars + d.optionChars);
+    if (d.timedOut && d.error !== null) {
       // Episode-owned cancellation is budget exhaustion, not provider failure.
       // Keep decision evidence, but do not blame the model or consume a body step.
     } else if (d.action === 'error' && d.error) {
@@ -102,7 +102,7 @@ export async function runPolicy(ep: Episode, model: DecisionModel, profile: Cont
       ep.time_to_goal_s = +elapsed.toFixed(1);
       break;
     }
-    if (elapsed >= task.maxWallS) break;
+    if (budget.expired()) break;
   }
   ep.loop_s = +(clock.now() - t0).toFixed(1);
   ep.decide_s = +(lat.reduce((a, b) => a + b, 0) / 1000).toFixed(2);
@@ -150,12 +150,14 @@ export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body
     const ask = ep.steps === 0 ? AGENT_FIRST_PROMPT(task.goal) : `Status:\n${body.digest?.() ?? ''}\nContinue toward the goal: ${task.goal}`;
     const prompt = `${ask}\nBudget: ${JSON.stringify(budget.view(ep.steps, used, ep.progress))}`;
     const remainingMs = Math.max(1, Math.floor((task.maxWallS - used) * 1000));
+    const signal = timeoutSignal(remainingMs);
+    budget.bindDeadline(signal, () => clock.now() - t0 >= task.maxWallS);
     let cancelled = false;
     let invocationFailed = false;
     const toolCallsBefore = body.state().counters.toolCalls;
     body.setBusy(true);
     try {
-      const r = await agent.invoke(prompt, { limits: { turns: Math.min(CALLS_PER_STEP, budget.callsLeft()) }, cancelSignal: timeoutSignal(remainingMs) });
+      const r = await agent.invoke(prompt, { limits: { turns: Math.min(CALLS_PER_STEP, budget.callsLeft()) }, cancelSignal: signal });
       const u = r.metrics?.latestAgentInvocation?.usage;
       if (u) {
         ep.tokens_in += u.inputTokens ?? 0;
@@ -188,7 +190,7 @@ export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body
       ep.time_to_goal_s = +elapsed.toFixed(1);
       break;
     }
-    if (cancelled || invocationFailed || elapsed >= task.maxWallS) break;
+    if (cancelled || invocationFailed || budget.expired()) break;
   }
   ep.loop_s = +(clock.now() - t0).toFixed(1);
   // A model/provider failure is neither a step nor wall-cap hit. The error

@@ -1,7 +1,8 @@
 /**
  * Did the action actually happen? A post-condition per macro-action, read from
- * the WORLD — ported from v3 (brain/src/mcbrain/verify.py) without changes in
- * meaning.
+ * the WORLD — ported from v3 (brain/src/mcbrain/verify.py). One check differs:
+ * placing a table is judged by the server's count of tables this player placed.
+ * v3 counted tables nearby, which also rises when the body walks up to one.
  *
  * A tool returning without throwing only means the request was answered. The
  * tools report partial or no effect as ordinary text ("placed 0/25 … FAILED
@@ -31,6 +32,8 @@ export interface Snapshot {
   pos: Vec;
   food: number;
   tablesNear: number;
+  /** Crafting tables this player has placed, by the server's count. Read only for `place_crafting_table`. */
+  tablesPlaced: number;
   /** hostile name → nearest distance */
   hostiles: Record<string, number>;
   /** Plan positions that are solid: the shelter's world truth. Keys "x,y,z". */
@@ -40,7 +43,7 @@ export interface Snapshot {
 
 const key = (p: Vec) => `${p.x},${p.y},${p.z}`;
 
-export async function takeSnapshot(body: Body, hostile: readonly string[], plan: Vec[] | null, t: number): Promise<Snapshot> {
+export async function takeSnapshot(body: Body, hostile: readonly string[], plan: Vec[] | null, t: number, withPlaced = false): Promise<Snapshot> {
   const s = body.state();
   const tables = await body.call('find_blocks', { name: 'crafting_table', maxDistance: 4, count: 4 });
   const around = await body.call('look_around', { radius: 24 });
@@ -57,6 +60,7 @@ export async function takeSnapshot(body: Body, hostile: readonly string[], plan:
     pos: s.pos ?? { x: 0, y: 0, z: 0 },
     food: Number(s.food ?? 0),
     tablesNear: Array.isArray(tables.data) ? tables.data.length : 0,
+    tablesPlaced: withPlaced ? (await body.stats()).placed.crafting_table ?? 0 : 0,
     hostiles: near,
     solid,
     t,
@@ -121,8 +125,8 @@ export function checkAction(action: string, meta: ActionMeta, a: Snapshot, b: Sn
     return v(yes(n > 0), `bag ${item} ${a.inv[item] ?? 0}→${b.inv[item] ?? 0}`, n > 0 ? '' : why || `no ${item} appeared`);
   }
   if (action === 'place_crafting_table') {
-    const ok = b.tablesNear > a.tablesNear;
-    return v(yes(ok), `crafting tables within 4 blocks ${a.tablesNear}→${b.tablesNear}`, ok ? '' : why || 'no new table in reach');
+    const ok = b.tablesPlaced > a.tablesPlaced;
+    return v(yes(ok), `crafting tables you placed ${a.tablesPlaced}→${b.tablesPlaced}`, ok ? '' : why || 'no table was placed');
   }
   if (action === 'walk_to_table') {
     const ok = b.tablesNear > 0;

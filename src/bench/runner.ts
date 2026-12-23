@@ -77,7 +77,7 @@ export async function runEpisode(o: EpisodeOptions): Promise<Episode> {
     const live = await createLiveBody({ host: '127.0.0.1', port: o.ports[0], username: 'StrandsBot', version: worldCfg.version });
     rig = new Rig(live);
     const marks: Marks = {};
-    await goalState(rig, marks); // baseline: tables in reach before the brain acts
+    await goalState(rig, marks); // baseline: the clock before the brain acts
     ep.setup_s = +((performance.now() - t0) / 1000).toFixed(1);
     if (o.arm.kind === 'policy') {
       await runPolicy(ep, o.arm.model(), o.arm.profile, o.task, rig, marks);

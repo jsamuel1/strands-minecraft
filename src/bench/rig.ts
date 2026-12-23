@@ -27,8 +27,8 @@ import { wireBodyRails } from '../body-rails.js';
 import { systemNoteFor, classifyMessage } from '../chatrail.js';
 import { inventoryHighlights } from '../digest.js';
 import { carriedView, countCarried } from '../tools/helpers.js';
-import { budgetTools, type EpisodeBudget } from './budget.js';
-import { errorOutcome, toOutcome, type Body, type BodyEvent, type BodySnapshot, type ToolOutcome, type Vec } from './body.js';
+import { budgetTools, READ_ONLY_TOOLS, type EpisodeBudget } from './budget.js';
+import { errorOutcome, toOutcome, type Body, type BodyEvent, type BodySnapshot, type PlayerStats, type ToolOutcome, type Vec } from './body.js';
 
 /** Reflexes that move the body or collect on their own — off for every arm, so a gain is the brain's. */
 export const REFLEX_MODES_OFF = 'item_magnet,elbow_room,idle_staring';
@@ -77,6 +77,21 @@ export function countingTools<T extends Tool>(tools: T[], counters: { toolCalls:
   }));
 }
 
+/** Statistic categories in the server's registry order; the packet names items by number. */
+const STAT_CRAFTED = 1;
+const STAT_USED = 2; // for a block item: placed
+
+/** Fold one `statistics` packet in. The server sends absolute values, and only those that changed. */
+export function applyStatistics(stats: PlayerStats, packet: unknown, itemName: (id: number) => string | undefined): void {
+  for (const e of (packet as { entries?: Array<{ categoryId: number; statisticId: number; value: number }> })?.entries ?? []) {
+    const into = e.categoryId === STAT_CRAFTED ? stats.crafted : e.categoryId === STAT_USED ? stats.placed : null;
+    const name = into && itemName(e.statisticId);
+    if (into && name) into[name] = e.value;
+  }
+}
+
+type StatsClient = { on(event: 'statistics', fn: (p: unknown) => void): void; once(event: 'statistics', fn: () => void): void; removeListener(event: 'statistics', fn: () => void): void; write(name: string, data: object): void };
+
 export class Rig implements Body {
   readonly tools: MountedTool[];
   readonly counters = { toolCalls: 0, toolErrors: 0, deaths: 0, reconnects: 0 };
@@ -86,6 +101,7 @@ export class Rig implements Body {
   private busy = false;
   private inFlight = 0;
   private budget: EpisodeBudget | null = null;
+  private readonly playerStats: PlayerStats = { crafted: {}, placed: {} };
   sentinel: SentinelHandle | null = null;
   reflexes: ReflexHandle | null = null;
 
@@ -96,6 +112,9 @@ export class Rig implements Body {
     const guarded = guardTools(base, { epoch: body.epoch, detail: () => `The body was ${bot.username} at the time of the drop.` });
     // Budget outermost: a refused call never reaches the counters or the body.
     this.tools = budgetTools(countingTools(guarded, this.counters, this.toolCounts), () => this.budget);
+    body.onEachBot((b) => {
+      (b as { _client?: StatsClient })._client?.on('statistics', (p) => applyStatistics(this.playerStats, p, (id) => b.registry.items[id]?.name));
+    });
     if (opts.rails === false) return;
     const note = (text: string) => this.push('note', text);
     const reflex = (name: string, prompt: string) => this.push('reflex', prompt, name);
@@ -133,8 +152,23 @@ export class Rig implements Body {
     if (!t) return { ok: false, text: `No tool named '${tool}' on this body.`, data: null };
     this.inFlight += 1;
     try {
-      return toOutcome(await executeDirectTool(t, args));
+      // Reading the world stays possible after the deadline: the final verdict needs it.
+      const cancelSignal = READ_ONLY_TOOLS.has(tool) ? undefined : this.budget?.signal ?? undefined;
+      return toOutcome(await executeDirectTool(t, args, { cancelSignal }));
     } catch (err) { return errorOutcome(err); } finally { this.inFlight -= 1; }
+  }
+
+  async stats(timeoutMs = 3_000): Promise<PlayerStats> {
+    const client = (this.body.bot as { _client?: StatsClient })._client;
+    if (client) {
+      await new Promise<void>((resolve) => {
+        const done = () => { clearTimeout(timer); client.removeListener('statistics', done); resolve(); };
+        const timer = setTimeout(done, timeoutMs);
+        client.once('statistics', done);
+        try { client.write('client_command', { actionId: 1 }); } catch { done(); }
+      });
+    }
+    return { crafted: { ...this.playerStats.crafted }, placed: { ...this.playerStats.placed } };
   }
 
   blocks(positions: Vec[]) { return probeBlocks(this.body.bot, positions); }

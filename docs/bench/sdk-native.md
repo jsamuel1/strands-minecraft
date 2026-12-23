@@ -119,7 +119,8 @@ released 1.64.0 wheel.
 | Body | Node sidecar over MCP | same modules in-process; one episode per child process |
 | Reflexes | item_magnet, elbow_room, idle_staring off; safety on | same |
 | Alphabet + candidates | policy.py | ported 1:1 (`src/bench/policy.ts`) |
-| Verdicts | verify.py, world-checked | ported 1:1 (`src/bench/verify.ts`) |
+| Verdicts | verify.py, world-checked | ported (`src/bench/verify.ts`); placing a table is judged by the server's count, see [Changed checks](#changed-checks) |
+| Goal checks | tasks.py | logs16, cobble8 and iron1 same; **wood_tools and night differ**, see [Changed checks](#changed-checks) |
 | Decision state | aligned history, no empties, per-model char budget measured as `json.dumps` (Hobson 7,500, Jev 48,000) | same projection and unit (`pyJson`); **one cap for every arm**, 7,500 |
 | Questions per step | `next_action` + `last_step_succeeded` | same |
 | Agent arm | LLM + tools, `limits={"turns": 4}` per step | SDK `Agent`, same tools, upstream system prompt, at most 4 model calls per step |
@@ -135,12 +136,27 @@ stores the exact request text's source object and every new run is a separate
 harness cohort.
 
 Every decision/turn gets an abort signal for the remaining episode
-wall budget. Success is `task.check()` over body state after each step. The
-night task passes only on a clock that was read: a missing world time is ignored,
-never taken as dawn.
+wall budget. Success is `task.check()` over world state after each step.
 Infrastructure failures (`error`) remain separate in reports. Terminal provider
 failures are identifiable through `provider_errors` with no `cap_hit`, rather
 than being mislabelled as budget exhaustion. An episode process that dies without writing a row gets an infra row.
+
+### Changed checks
+
+Three checks read better evidence than v3's. v3 rows and `sdk-native-v1` rows are
+not re-scored, so compare wood_tools and night across harnesses with care.
+
+- **wood_tools** counts what the server says this player crafted (its statistics,
+  requested by the harness; no arm sees them). v3 counted a table once more tables
+  were nearby than at the start, so walking up to an existing one could pass, and
+  counted tools in the bag however they got there. A crafted item still counts
+  after it is placed, lost or worn out.
+- **place_crafting_table** is `done` when the server's count of tables this player
+  placed goes up. v3 looked for one more table within 4 blocks.
+- **night** passes on the first clock read of the morning after a night read. v3
+  needed a read in the first 1,000 ticks (50 s) of the day, so an arm with long
+  steps could survive and still fail. A missing world time is ignored, never taken
+  as dawn.
 
 ### One budget for every arm
 
@@ -154,8 +170,8 @@ both with units that mean the same thing for a policy arm and an agent arm:
 |---|---|---|---|
 | actions | one call to a tool that is not read-only | 4 × v3's step number (logs16 80 · wood_tools 96 · cobble8 128 · iron1 192 · night none) | tool dispatch: a call over the cap is refused and does not run, even when one turn requests several |
 | model calls | one answered model request | the same number as actions | before each request |
-| state | characters of world state and history in one request, measured with `pyJson` | 7,500 (`BENCH_STATE_CHARS`) | before each request |
-| wall clock | seconds of loop time | v3's wall cap | before each step, and by an abort signal during it |
+| state | characters of world state and history in one request, options included, measured with `pyJson` | 7,500 (`BENCH_STATE_CHARS`) | before each request |
+| wall clock | seconds of loop time | v3's wall cap | before each step, during each model call, and at tool dispatch: after the deadline no acting call starts, and one still running is not waited for |
 
 - **Why 4 ×.** It is the ceiling v3's agent arm already had (four model calls per
   step). Policy arms are raised to it. They can now make more decisions than in
@@ -167,17 +183,23 @@ both with units that mean the same thing for a policy arm and an agent arm:
 - **What counts as an action.** The read-only tools are listed in
   `READ_ONLY_TOOLS`. Every other tool is charged, including any added later. A
   composite tool such as `dig_vein` is one action for every arm.
-- **What does not count as state.** The interface each kind needs: question text,
-  option ids and descriptions for a policy arm; system prompt and tool specs for
-  an agent arm.
+- **What counts as state.** For a policy arm, the decision state plus the offered
+  options: their descriptions carry positions, counts and distances. For an agent
+  arm, every message. Fixed interface text is free for both: the question wording,
+  or the system prompt and tool specs.
+- **Unit.** `pyJson` characters, v3's unit, not bytes on the wire. The state is
+  sent indented, so the request body is somewhat longer than the count.
+- **At the deadline.** The body's tools cannot be cancelled. One left running may
+  still change the world until the body disconnects moments later. Nothing after
+  the deadline is scored as a success.
 - **What still differs.** The harness looks around for a policy arm before each
   decision, at no action or model-call cost. An agent that wants to look around
   spends a model call on it. SDK throttle retries are not charged; a policy arm
   has none and stops at the first provider failure.
 
 Every arm is told its budget and what it has used. Rows record `action_budget`,
-`actions_used`, `actions_refused`, `model_call_budget`, `state_chars_budget`,
-`state_chars_max` and `budget_hit` (`actions` | `model_calls` | `wall`).
+`actions_used`, `actions_refused` (after the cap or the deadline), `model_call_budget`, `state_chars_budget`,
+`state_chars_max`, `wall_budget_s` and `budget_hit` (`actions` | `model_calls` | `wall`).
 `cap_hit` keeps v3's values: `steps` for either count cap, or `wall`. `steps`
 keeps v3's meaning and is not a budget.
 
@@ -215,6 +237,10 @@ npm run bench -- run --arms decider --tasks wood_tools --n 1 --run-id smoke
 npm run bench -- report bench-results/sdk-native/smoke
 ```
 
+`report` takes several directories. It never pools two of them, two harness
+versions or two sets of budgets into one row, and prints the budgets recorded
+with each run.
+
 **3. A cohort:** `--arms decider,jev,llm-policy,agent --tasks logs16,wood_tools,cobble8,iron1,night --n 3`.
 Arms within one (task, episode) are interleaved.
 
@@ -235,7 +261,7 @@ under `bench-results/` outside `sdk-native/`, and refuses every existing
 
 Knobs: `BENCH_MC_IMAGE`, `BENCH_MC_VERSION`, `BENCH_SEED`, `--port-base`
 (default 25600; the world uses it and +1), and v3's `POLICY_*` variables
-for the candidate list. `BENCH_STATE_CHARS` sets the state cap for every arm, and
+for the candidate list. `BENCH_STATE_CHARS` (at least 4,000) sets the state cap for every arm, and
 `POLICY_HISTORY_STEPS` (default 12) the policy history window. The per-arm
 `POLICY_STATE_CHARS_*` and `POLICY_HISTORY_STEPS_*` variables are gone.
 

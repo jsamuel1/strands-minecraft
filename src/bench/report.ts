@@ -1,6 +1,8 @@
 /**
  * The human results table — v3's `mcbench report`, ported: per arm × task,
- * median (min–max) per episode, budgets starred.
+ * median (min–max) per episode, budgets starred. A row of the table is one run
+ * directory, one harness version and one set of budgets: episodes from
+ * different ones are never pooled, whatever the directories are called.
  *
  * Columns: n, success, fail, decisions, actions, decide s, elapsed s, decide %.
  * - decisions: model calls that chose what to do (policy: one ask per step; agent: model calls).
@@ -10,16 +12,42 @@
  * - `*` on a max: at least one episode in the row hit that budget (decisions → model-call or step cap, actions → action cap, elapsed → wall cap).
  * - fail counts goal-not-reached; infrastructure failures show as `+N infra`.
  */
-import { readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { limitsFor } from './budget.js';
-import { SUITE, UNCAPPED_STEPS } from './tasks.js';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, join, resolve, sep } from 'node:path';
+import { SUITE } from './tasks.js';
 
-type Row = Record<string, any> & { _run: string };
+type Row = Record<string, any> & { _run: string; _dir?: string; _manifest?: Record<string, any> };
 
 export function loadRun(dir: string, label?: string): Row[] {
-  return readFileSync(join(dir, 'episodes.jsonl'), 'utf8').split('\n').filter((l) => l.trim())
-    .map((l) => ({ ...JSON.parse(l), _run: label ?? basename(resolve(dir)) }));
+  const _dir = resolve(dir);
+  const manifest = join(_dir, 'run.json');
+  const _manifest = existsSync(manifest) ? JSON.parse(readFileSync(manifest, 'utf8')) : undefined;
+  return readFileSync(join(_dir, 'episodes.jsonl'), 'utf8').split('\n').filter((l) => l.trim())
+    .map((l) => ({ ...JSON.parse(l), _run: label ?? basename(_dir), _dir, _manifest }));
+}
+
+const dirOf = (r: Row) => r._dir ?? r._run;
+const harnessOf = (r: Row) => String(r.harness ?? 'not recorded');
+const cap = (n: unknown) => (n === null ? '∞' : n ?? '?');
+
+/** The budgets this episode ran under, from its own row or its run's manifest. Never from today's defaults. */
+function budgetOf(r: Row): string {
+  const m = r._manifest?.task_budgets?.[r.task] ?? {};
+  if ('action_budget' in r) return `${cap(r.action_budget)} actions, ${cap(r.model_call_budget)} model calls, ${cap(r.state_chars_budget)} state chars, ${cap(r.wall_budget_s ?? m.wall_s)} s`;
+  return 'steps' in m ? `${m.steps >= 10_000 ? '∞' : m.steps} steps, ${cap(m.wall_s)} s` : 'not recorded';
+}
+
+/** A label per run directory: its name, with parent folders added where two directories share it. */
+function runLabels(rows: Row[]): Map<string, string> {
+  const dirs = new Map(rows.map((r) => [dirOf(r), r._run]));
+  return new Map([...dirs].map(([dir, name]) => {
+    const twins = [...dirs].filter(([d, n]) => d !== dir && n === name).map(([d]) => d.split(sep));
+    if (!twins.length) return [dir, name];
+    const parts = dir.split(sep);
+    let k = 1;
+    while (k < parts.length && twins.some((t) => t.slice(-k).join('/') === parts.slice(-k).join('/'))) k++;
+    return [dir, parts.slice(-k).join('/')];
+  }));
 }
 
 const median = (xs: number[]) => {
@@ -33,49 +61,48 @@ const cell = (xs: number[], digits: number, starred: boolean) =>
   `${f(median(xs), digits)} (${f(Math.min(...xs), digits)}–${f(Math.max(...xs), digits)}${starred ? '*' : ''})`;
 
 export function table(rows: Row[]): string {
-  const groups = new Map<string, Row[]>();
+  const labels = runLabels(rows);
+  // cohort (run directory + harness + arm) → task and budgets → episodes
+  const cohorts = new Map<string, Map<string, Row[]>>();
   for (const r of rows) {
-    const k = `${r._run}\u0000${r.arm}\u0000${r.task}`;
-    groups.set(k, [...(groups.get(k) ?? []), r]);
+    const c = JSON.stringify([dirOf(r), harnessOf(r), r.arm]);
+    const groups = cohorts.get(c) ?? new Map<string, Row[]>();
+    cohorts.set(c, groups);
+    const g = JSON.stringify([r.task, budgetOf(r)]);
+    groups.set(g, [...(groups.get(g) ?? []), r]);
   }
-  const out = ['| arm | run | task | n | success | fail | decisions | actions | decide s | elapsed s | decide % |', '|---|---|---|---|---|---|---|---|---|---|---|'];
-  const arms = [...new Set(rows.map((r) => `${r._run}\u0000${r.arm}`))];
-  for (const ra of arms) {
-    const [run, arm] = ra.split('\u0000');
-    for (const t of SUITE) {
-      const g = groups.get(`${run}\u0000${arm}\u0000${t.id}`);
-      if (!g) continue;
+  const out = ['| arm | run | harness | task | n | success | fail | decisions | actions | decide s | elapsed s | decide % |', '|---|---|---|---|---|---|---|---|---|---|---|---|'];
+  const budgets = new Set<string>();
+  const taskOrder = (id: string) => SUITE.findIndex((t) => t.id === id);
+  for (const groups of cohorts.values()) {
+    for (const g of [...groups.values()].sort((a, b) => taskOrder(a[0].task) - taskOrder(b[0].task))) {
+      const { arm, task } = g[0];
+      const run = labels.get(dirOf(g[0]));
+      const harness = harnessOf(g[0]);
+      budgets.add(`- ${run} (${harness}) ${task}: ${budgetOf(g[0])}`);
+      const head = `| ${arm} | ${run} | ${harness} | ${task} | ${g.length} |`;
       const ok = g.filter((r) => !r.error);
       const infra = g.length - ok.length;
       const fail = `${ok.filter((r) => !r.success).length}${infra ? `+${infra} infra` : ''}`;
+      if (!ok.length) {
+        out.push(`${head} 0 | ${fail} | – | – | – | – | – |`);
+        continue;
+      }
       // Rows from before budget_hit say only 'steps' or 'wall'.
       const caps = ok.filter((r) => !r.success).map((r) => r.budget_hit ?? r.cap_hit);
       const acts = ok.every((r) => typeof r.actions_used === 'number') ? cell(ok.map((r) => Number(r.actions_used)), 0, caps.includes('actions')) : '–';
-      if (!ok.length) {
-        out.push(`| ${arm} | ${run} | ${t.id} | ${g.length} | 0 | ${fail} | – | – | – | – | – |`);
-        continue;
-      }
       const dec = ok.map((r) => Number(r.decide_s ?? 0));
       const ela = ok.map((r) => Number(r.loop_s ?? 0));
       const share = ela.reduce((a, b) => a + b, 0) ? (100 * dec.reduce((a, b) => a + b, 0)) / ela.reduce((a, b) => a + b, 0) : 0;
-      out.push(`| ${arm} | ${run} | ${t.id} | ${g.length} | ${ok.filter((r) => r.success).length} | ${fail} | `
+      out.push(`${head} ${ok.filter((r) => r.success).length} | ${fail} | `
         + `${cell(ok.map((r) => Number(r.model_calls)), 0, caps.includes('steps') || caps.includes('model_calls'))} | ${acts} | ${cell(dec, 1, false)} | `
         + `${cell(ela, 0, caps.includes('wall'))} | ${share.toFixed(1)}% |`);
     }
   }
-  const shared = rows.filter((r) => 'action_budget' in r);
-  const stateCaps = [...new Set(shared.map((r) => r.state_chars_budget))].join(', ');
-  const budgets: string[] = [];
-  if (shared.length) {
-    const caps = SUITE.map((t) => { const l = limitsFor(t); return `${t.id} ${l.actions ?? '∞'}/${l.modelCalls ?? '∞'}/${l.wallS}s`; }).join(', ');
-    budgets.push(`Budgets, the same for every arm (actions/model calls/wall clock): ${caps}. State per request: ${stateCaps} chars.`);
+  const commits = [...new Set(rows.map((r) => `${harnessOf(r)}@${r.brain_commit ?? '?'} sdk ${r.strands_sdk ?? r.strands_commit ?? '?'}`))].join('; ');
+  out.push('', 'Cells: median (min–max) per episode. `*` on a max: an episode hit that budget.', `Harness: ${commits}.`, '', 'Budgets, as recorded with each run:', ...budgets);
+  if (rows.some((r) => !('action_budget' in r))) {
+    out.push('', 'Rows without an action budget capped steps. A step was one decision for a policy arm and up to four model calls for an agent, so those arms did not have equal budgets.');
   }
-  // Say so rather than print one number for two units.
-  if (rows.some((r) => !('action_budget' in r) && !/^sdk-native-v2/.test(String(r.harness)))) {
-    const caps = SUITE.map((t) => `${t.id} ${t.maxSteps < UNCAPPED_STEPS ? t.maxSteps : '∞'}/${t.maxWallS}s`).join(', ');
-    budgets.push(`Older rows (before sdk-native-v2) used step cap/wall clock: ${caps}. A step was one decision for a policy arm and up to four model calls for an agent, so those arms did not have equal budgets.`);
-  }
-  const harnesses = [...new Set(rows.map((r) => `${r.harness}@${r.brain_commit ?? '?'} sdk ${r.strands_sdk ?? r.strands_commit ?? '?'}`))].join('; ');
-  out.push('', 'Cells: median (min–max) per episode. `*` on a max: an episode hit that budget.', ...budgets, `Harness: ${harnesses}.`);
   return out.join('\n');
 }

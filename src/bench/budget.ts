@@ -10,10 +10,12 @@
  *     dispatch (`budgetTools`). A call past the cap is refused and never runs.
  *   - model call: one answered model request. SDK throttle retries are not charged.
  *   - state chars: `pyJson` length of what the model is shown about the world and
- *     its own past: the decision state (policy) or the message history (agent).
- *     Bounded on every request. The interface is not state for either kind: option
- *     ids and descriptions (policy), system prompt and tool specs (agent).
- *   - wall seconds: `task.maxWallS`, enforced by the loops.
+ *     its own past. Policy: the decision state plus the offered options, whose
+ *     descriptions carry positions, counts and distances. Agent: the message
+ *     history. Bounded on every request. Fixed interface text is not state: the
+ *     question wording (policy), system prompt and tool specs (agent).
+ *   - wall seconds: `task.maxWallS`. The loops stop at it, and no acting call
+ *     starts after it or is waited for past it.
  */
 import { Message, TextBlock, ToolResultBlock, type Model, type StreamOptions, type Tool, type ToolContext, type ToolStreamGenerator } from '@strands-agents/sdk';
 import { UNCAPPED_STEPS, type Task } from './tasks.js';
@@ -23,12 +25,15 @@ export const CALLS_PER_STEP = 4;
 
 const DEFAULT_STATE_CHARS = 7_500;
 
+/** Room for a full set of options and the facts that are never trimmed. */
+const MIN_STATE_CHARS = 4_000;
+
 /** The shared state cap. 7,500 is what strands-decider's 4,096-token window holds, so every arm gets that. */
 export function stateCharsCap(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.BENCH_STATE_CHARS;
   if (!raw) return DEFAULT_STATE_CHARS;
   const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1_000) throw new Error(`BENCH_STATE_CHARS must be an integer of at least 1000, got ${JSON.stringify(raw)}`);
+  if (!Number.isInteger(n) || n < MIN_STATE_CHARS) throw new Error(`BENCH_STATE_CHARS must be an integer of at least ${MIN_STATE_CHARS}, got ${JSON.stringify(raw)}`);
   return n;
 }
 
@@ -52,20 +57,37 @@ export function limitsFor(task: Task, stateChars = stateCharsCap()): BudgetLimit
 
 export class EpisodeBudget {
   actions = 0;
-  /** Acting calls asked for after the cap. They did not run. */
+  /** Acting calls asked for after the cap or the deadline. They did not run. */
   refused = 0;
   modelCalls = 0;
   /** The largest state any request carried. */
   maxStateChars = 0;
 
+  /** Aborts at the episode deadline. */
+  signal: AbortSignal | null = null;
+  private late: () => boolean = () => false;
+
   constructor(readonly limits: BudgetLimits) {}
 
-  /** Charge one tool call before it runs. False = over the cap: do not run it. */
+  /** The episode deadline as a signal, and as a clock for when the signal's timer runs late. */
+  bindDeadline(signal: AbortSignal, late: () => boolean): void {
+    this.signal = signal;
+    this.late = late;
+  }
+
+  expired(): boolean { return this.signal?.aborted === true || this.late(); }
+
+  /** Charge one tool call before it runs. False = over the cap or past the deadline: do not run it. */
   tryAction(tool: string): boolean {
     if (READ_ONLY_TOOLS.has(tool)) return true;
+    if (this.expired()) { this.refused += 1; return false; }
     if (this.limits.actions !== null && this.actions >= this.limits.actions) { this.refused += 1; return false; }
     this.actions += 1;
     return true;
+  }
+
+  refusal(tool: string): string {
+    return this.expired() ? `The episode time is over: '${tool}' was not run.` : `Action budget exhausted: '${tool}' was not run.`;
   }
 
   /** Check a request's state against the cap at the point it is sent. */
@@ -98,27 +120,55 @@ export class EpisodeBudget {
   }
 }
 
-const refusal = (tool: string) => `Action budget exhausted: '${tool}' was not run.`;
+const ABANDONED = Symbol('deadline');
 
-/** Charge every acting call at dispatch, on both SDK execution paths (`stream` and `invoke`). */
+/** `work`, or ABANDONED once the signal aborts. No body tool honours a cancel signal, so waiting must stop here. */
+async function untilDeadline<R>(work: Promise<R>, signal: AbortSignal | null | undefined): Promise<R | typeof ABANDONED> {
+  if (!signal) return work;
+  let onAbort!: () => void;
+  const aborted = new Promise<typeof ABANDONED>((resolve) => { onAbort = () => resolve(ABANDONED); });
+  if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true });
+  // `work` first: a call that finished as the signal fired still reports its own result.
+  try { return await Promise.race([work, aborted]); } finally { signal.removeEventListener('abort', onAbort); work.catch(() => undefined); }
+}
+
+const abandoned = (tool: string) => `The episode time ran out while '${tool}' was running; its result is unknown.`;
+
+/**
+ * Charge every acting call at dispatch, on both SDK execution paths (`stream`
+ * and `invoke`), and stop waiting for it at the episode deadline.
+ */
 export function budgetTools<T extends Tool>(tools: T[], current: () => EpisodeBudget | null): T[] {
-  const allowed = (tool: string) => current()?.tryAction(tool) ?? true;
   return tools.map((t) => new Proxy(t, {
     get(obj, prop) {
       const name = obj.toolSpec.name;
       const v = Reflect.get(obj, prop, obj) as unknown;
       if (prop === 'stream') {
         return async function* (context: ToolContext): ToolStreamGenerator {
-          if (!allowed(name)) {
-            return new ToolResultBlock({ toolUseId: context.toolUse.toolUseId, status: 'error', content: [new TextBlock(refusal(name))], error: new Error(refusal(name)) });
+          const failed = (text: string) => new ToolResultBlock({ toolUseId: context.toolUse.toolUseId, status: 'error', content: [new TextBlock(text)], error: new Error(text) });
+          const budget = current();
+          if (budget && !budget.tryAction(name)) return failed(budget.refusal(name));
+          if (!budget || READ_ONLY_TOOLS.has(name)) return yield* obj.stream(context);
+          const source = obj.stream(context);
+          for (;;) {
+            const next = await untilDeadline(source.next(), budget.signal);
+            if (next === ABANDONED) {
+              void source.return(undefined as unknown as ToolResultBlock).catch(() => undefined);
+              return failed(abandoned(name));
+            }
+            if (next.done) return next.value;
+            yield next.value;
           }
-          return yield* obj.stream(context);
         };
       }
       if (prop === 'invoke' && typeof v === 'function') {
         return async (...args: unknown[]) => {
-          if (!allowed(name)) throw new Error(refusal(name));
-          return (v as (...a: unknown[]) => unknown).apply(obj, args);
+          const budget = current();
+          if (budget && !budget.tryAction(name)) throw new Error(budget.refusal(name));
+          const work = Promise.resolve((v as (...a: unknown[]) => unknown).apply(obj, args));
+          const out = await untilDeadline(work, READ_ONLY_TOOLS.has(name) ? null : budget?.signal);
+          if (out === ABANDONED) throw new Error(abandoned(name));
+          return out;
         };
       }
       return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(obj) : v;

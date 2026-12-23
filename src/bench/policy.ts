@@ -182,29 +182,41 @@ export interface MacroAction {
 export const RING: Array<[number, number, number]> = [0, 1].flatMap((dy) =>
   ([[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]] as const).map(([dx, dz]) => [dx, dy, dz] as [number, number, number]));
 
-export async function placeNear(body: Body, item: string): Promise<ToolOutcome> {
+export async function placeNear(body: Body, item: string, deadline: Deadline = NO_DEADLINE): Promise<ToolOutcome> {
   const p = body.state().pos ?? { x: 0, y: 0, z: 0 };
   const [x0, y0, z0] = [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)];
   let last: ToolOutcome = { ok: false, text: 'no spot tried', data: null };
   for (const [dx, dy, dz] of RING) {
+    if (deadline.expired()) break;
     last = await body.call('place_block', { item, x: x0 + dx, y: y0 + dy, z: z0 + dz });
     if (last.ok) return last;
   }
   return last;
 }
 
-export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+  if (signal?.aborted) { resolve(); return; }
+  const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', done, { once: true });
+});
 
-/** Run the steps in order; stop at the first failure unless tolerant. */
-export async function runAction(a: MacroAction, body: Body, wait: (ms: number) => Promise<void> = sleep): Promise<ToolOutcome[]> {
-  if (a.placeRing) return [await placeNear(body, 'crafting_table')];
+/** The episode deadline as the brain sees it. */
+export interface Deadline { signal?: AbortSignal; expired: () => boolean }
+const NO_DEADLINE: Deadline = { expired: () => false };
+type Wait = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+/** Run the steps in order; stop at the deadline, and at the first failure unless tolerant. */
+export async function runAction(a: MacroAction, body: Body, wait: Wait = sleep, deadline: Deadline = NO_DEADLINE): Promise<ToolOutcome[]> {
+  if (a.placeRing) return [await placeNear(body, 'crafting_table', deadline)];
   const outs: ToolOutcome[] = [];
   for (const [tool, args] of a.steps) {
+    if (deadline.expired()) { outs.push({ ok: false, text: `The episode time is over: '${tool}' was not run.`, data: null }); break; }
     const out = await body.call(tool, args);
     outs.push(out.ok || !a.tolerant ? out : { ok: true, text: `(skipped: ${short(out, 80)})`, data: null });
     if (!out.ok && !a.tolerant) break;
   }
-  if (a.waitS) await wait(a.waitS * 1000);
+  if (a.waitS && !deadline.expired()) await wait(a.waitS * 1000, deadline.signal);
   return outs;
 }
 
@@ -534,10 +546,11 @@ const TRIM_ORDER: ReadonlyArray<(s: Record<string, unknown>) => boolean> = [
  * The projection the model judges from, bounded by the profile's char budget.
  * `recent_actions[i]` and `previous_states[i]` describe the same step and are
  * trimmed first, oldest first. If the rest is still too large, the least useful
- * remaining facts go in TRIM_ORDER. Never returns a state over the cap.
+ * remaining facts go in TRIM_ORDER. `reserved` is what the offered options take
+ * of the same cap. Never returns a state that would put the request over it.
  * Size is measured as v3 measured it (`pyJson`).
  */
-export function decisionState(goal: string, ob: Observation, steps: Step[], budget: Record<string, unknown>, profile: ContextProfile): Record<string, unknown> {
+export function decisionState(goal: string, ob: Observation, steps: Step[], budget: Record<string, unknown>, profile: ContextProfile, reserved = 0): Record<string, unknown> {
   const window = steps.slice(-profile.historySteps);
   let state: Record<string, unknown> = {
     goal,
@@ -560,13 +573,13 @@ export function decisionState(goal: string, ob: Observation, steps: Step[], budg
   };
   if (profile.previousStates) state.previous_states = window.map((s) => s.before);
   state = dropEmpty(state);
-  const over = () => pyJson(state).length > profile.stateChars;
+  const over = () => pyJson(state).length + reserved > profile.stateChars;
   while (over() && Array.isArray(state.recent_actions) && state.recent_actions.length) {
     state.recent_actions = (state.recent_actions as unknown[]).slice(1);
     if (Array.isArray(state.previous_states)) state.previous_states = (state.previous_states as unknown[]).slice(1);
   }
   for (const trim of TRIM_ORDER) while (over() && trim(state)) { /* one item at a time */ }
-  if (over()) throw new Error(`decision state cannot fit the shared ${profile.stateChars}-char cap`);
+  if (over()) throw new Error(`decision state and ${reserved} chars of options cannot fit the shared ${profile.stateChars}-char cap`);
   return dropEmpty(state);
 }
 
@@ -607,6 +620,8 @@ export interface Decision {
   usage: { inputTokens?: number; outputTokens?: number };
   options: number;
   stateChars: number;
+  /** Offered options (ids and descriptions), in the same unit. Charged to the state cap with `stateChars`. */
+  optionChars: number;
   outcome: string;
   /** Transport only: every tool call returned. Never shown to the model. */
   transportOk: boolean;
@@ -616,7 +631,7 @@ export interface Decision {
   reason: string;
   lastStepP: number | null;
   probabilitySum: number | null;
-  /** True when this call ended because the episode-owned wall signal fired. */
+  /** True when the episode deadline passed before an action could run. `error` is null if the model had answered. */
   timedOut: boolean;
   request: { state: Record<string, unknown>; options: Record<string, string> };
 }
@@ -625,7 +640,7 @@ export interface PolicyBrainOptions {
   profile: ContextProfile;
   rendering?: OptionRendering;
   now?: () => number;
-  wait?: (ms: number) => Promise<void>;
+  wait?: Wait;
 }
 
 /** Observe → candidates → one ask (next action + last-step judgment) → execute → verify. */
@@ -636,7 +651,7 @@ export class PolicyBrain {
   private blockS: number[] = [];
   readonly rendering: OptionRendering;
   private readonly now: () => number;
-  private readonly wait: (ms: number) => Promise<void>;
+  private readonly wait: Wait;
 
   constructor(readonly model: DecisionModel, readonly body: Body, readonly goal: string, readonly o: PolicyBrainOptions) {
     this.rendering = o.rendering ?? (model instanceof SelfHostedDecisionModel ? 'criteria' : 'question_text');
@@ -644,16 +659,20 @@ export class PolicyBrain {
     this.wait = o.wait ?? sleep;
   }
 
-  async step(cancelSignal?: AbortSignal): Promise<Decision> {
+  async step(cancelSignal?: AbortSignal, late: () => boolean = () => false): Promise<Decision> {
+    const deadline: Deadline = { signal: cancelSignal, expired: () => cancelSignal?.aborted === true || late() };
     const tStart = this.now();
     const ob = await observe(this.body, this.o.profile);
     const acts = candidates(ob);
-    const state = decisionState(this.goal, ob, this.steps, this.budget, this.o.profile);
+    // Options are built from the full observation, so they are world state too: the state gets what they leave.
+    const options = Object.fromEntries(acts.map((a) => [a.id, a.description]));
+    const optionChars = pyJson(options).length;
+    const state = decisionState(this.goal, ob, this.steps, this.budget, this.o.profile, optionChars);
     const questions = buildQuestions(acts, this.steps.length > 0, this.rendering);
-    const request = { state, options: Object.fromEntries(acts.map((a) => [a.id, a.description])) };
+    const request = { state, options };
     const n = this.decisions.length + 1;
     const stateChars = pyJson(state).length;
-    const base = { step: n, options: acts.length, stateChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false } as const;
+    const base = { step: n, options: acts.length, stateChars, optionChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false } as const;
     const t0 = performance.now();
     let resp;
     try {
@@ -692,6 +711,12 @@ export class PolicyBrain {
       lastStepP: lastP === undefined ? null : +lastP.toFixed(4),
       probabilitySum: extras.probabilitySums?.next_action ?? null,
     };
+    if (deadline.expired()) {
+      // The model answered, but too late to act on.
+      Object.assign(d, { timedOut: true, action: 'timeout', transportOk: false, check: 'the answer came after the episode wall deadline; no action ran', reason: 'episode wall deadline reached' });
+      this.decisions.push(d);
+      return d;
+    }
     const act = acts.find((a) => a.id === d.action);
     let modelOutcome = '';
     if (!act) {
@@ -700,11 +725,12 @@ export class PolicyBrain {
       [d.verdict, d.check, d.reason] = ['no_effect', 'no such option; nothing ran', d.error];
     } else {
       const plan = act.meta.plan ?? null;
-      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now());
+      const placing = act.placeRing === true;
+      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now(), placing);
       this.body.setBusy(true);
       let outs: ToolOutcome[];
-      try { outs = await runAction(act, this.body, this.wait); } finally { this.body.setBusy(false); }
-      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now());
+      try { outs = await runAction(act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
+      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now(), placing);
       d.transportOk = outs.every((o) => o.ok);
       const full = outs.map((o) => o.text).join(' | ');
       d.outcome = outs.map((o) => short(o, 160)).join(' | ').slice(0, 400);

@@ -27,6 +27,16 @@ export interface Vec { x: number; y: number; z: number }
 
 export interface BodyEvent { seq: number; kind: string; text: string; name?: string }
 
+/**
+ * What the SERVER says this player has crafted and placed, by item name. It
+ * tells a table the bot made from one it found, which the bag and the blocks
+ * nearby cannot.
+ */
+export interface PlayerStats {
+  crafted: Record<string, number>;
+  placed: Record<string, number>;
+}
+
 /** The facts the policy and the goal checks read, each step. */
 export interface BodySnapshot {
   pos: Vec | null;
@@ -44,6 +54,8 @@ export interface BodySnapshot {
 export interface Body {
   state(): BodySnapshot;
   call(tool: string, args?: Record<string, unknown>): Promise<ToolOutcome>;
+  /** Ask the server for the player's statistics (NOT a tool; no arm sees it). Unanswered = the last known values. */
+  stats(): Promise<PlayerStats>;
   /** World-truth probe (NOT a tool; no arm sees it): what occupies each position. */
   blocks(positions: Vec[]): Array<Vec & { name: string; solid: boolean }>;
   /** Body events since the last drain (notes, reflexes, revive, death). */
