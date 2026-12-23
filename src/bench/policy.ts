@@ -188,14 +188,19 @@ export function ringSpots(body: Body): Vec[] {
   return RING.map(([dx, dy, dz]) => ({ x: Math.floor(p.x) + dx, y: Math.floor(p.y) + dy, z: Math.floor(p.z) + dz }));
 }
 
-export async function placeNear(body: Body, item: string, deadline: Deadline = NO_DEADLINE, spots: Vec[] = ringSpots(body)): Promise<ToolOutcome> {
+/** What a macro-action did. `started` is false when not one of its tool calls began, so the body did nothing. */
+export interface ActionRun { outs: ToolOutcome[]; started: boolean }
+
+export async function placeNear(body: Body, item: string, deadline: Deadline = NO_DEADLINE, spots: Vec[] = ringSpots(body)): Promise<ActionRun> {
   let last: ToolOutcome = { ok: false, text: 'no spot tried', data: null };
+  let started = false;
   for (const spot of spots) {
     if (deadline.expired()) break;
     last = await body.call('place_block', { item, ...spot });
-    if (last.ok) return last;
+    if (!last.notRun) started = true;
+    if (last.ok) break;
   }
-  return last;
+  return { outs: [last], started };
 }
 
 export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
@@ -211,17 +216,19 @@ const NO_DEADLINE: Deadline = { expired: () => false };
 type Wait = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 /** Run the steps in order; stop at the deadline, and at the first failure unless tolerant. */
-export async function runAction(a: MacroAction, body: Body, wait: Wait = sleep, deadline: Deadline = NO_DEADLINE): Promise<ToolOutcome[]> {
-  if (a.placeRing) return [await placeNear(body, 'crafting_table', deadline, a.meta.spots)];
+export async function runAction(a: MacroAction, body: Body, wait: Wait = sleep, deadline: Deadline = NO_DEADLINE): Promise<ActionRun> {
+  if (a.placeRing) return placeNear(body, 'crafting_table', deadline, a.meta.spots);
   const outs: ToolOutcome[] = [];
+  let started = false;
   for (const [tool, args] of a.steps) {
     if (deadline.expired()) { outs.push({ ok: false, text: `The episode time is over: '${tool}' was not run.`, data: null }); break; }
     const out = await body.call(tool, args);
+    if (!out.notRun) started = true;
     outs.push(out.ok || !a.tolerant ? out : { ok: true, text: `(skipped: ${short(out, 80)})`, data: null });
     if (!out.ok && !a.tolerant) break;
   }
   if (a.waitS && !deadline.expired()) await wait(a.waitS * 1000, deadline.signal);
-  return outs;
+  return { outs, started };
 }
 
 const COLLECT: ToolStep = ['collect_ground_items', { radius: 8 }];
@@ -635,7 +642,7 @@ export interface Decision {
   reason: string;
   lastStepP: number | null;
   probabilitySum: number | null;
-  /** True when the step was cancelled before an action could run. `error` is null if the model had answered. */
+  /** True when the step was cancelled before any tool call of an action started. `error` is null if the model had answered. */
   timedOut: boolean;
   /** False when the time ran out, or the step was cancelled, before the request was sent. */
   asked: boolean;
@@ -721,12 +728,13 @@ export class PolicyBrain {
       lastStepP: lastP === undefined ? null : +lastP.toFixed(4),
       probabilitySum: extras.probabilitySums?.next_action ?? null,
     };
-    if (deadline.expired()) {
-      // The model answered, but too late to act on.
-      Object.assign(d, { timedOut: true, action: 'timeout', transportOk: false, check: 'the answer came after the episode wall deadline; no action ran', reason: 'episode wall deadline reached' });
+    // The model answered, but nothing was done with it: a decision, not a step.
+    const outOfTime = (check: string): Decision => {
+      Object.assign(d, { timedOut: true, action: 'timeout', transportOk: false, check, reason: 'episode wall deadline reached' });
       this.decisions.push(d);
       return d;
-    }
+    };
+    if (deadline.expired()) return outOfTime('the answer came after the episode wall deadline; no action ran');
     const act = acts.find((a) => a.id === d.action);
     let modelOutcome = '';
     if (!act) {
@@ -739,8 +747,11 @@ export class PolicyBrain {
       const spots = act.placeRing ? ringSpots(this.body) : [];
       const before = await takeSnapshot(this.body, HOSTILE, plan, this.now(), spots);
       this.body.setBusy(true);
-      let outs: ToolOutcome[];
-      try { outs = await runAction(act.placeRing ? { ...act, meta: { ...act.meta, spots } } : act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
+      let run: ActionRun;
+      try { run = await runAction(act.placeRing ? { ...act, meta: { ...act.meta, spots } } : act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
+      // Judged by what started, not by the clock now: an action the deadline interrupted is still a step.
+      if (!run.started && deadline.expired()) return outOfTime(`'${act.id}' was chosen in time, but the episode wall deadline passed before it could start; no action ran`);
+      const { outs } = run;
       const after = await takeSnapshot(this.body, HOSTILE, plan, this.now(), spots);
       d.transportOk = outs.every((o) => o.ok);
       const full = outs.map((o) => o.text).join(' | ');

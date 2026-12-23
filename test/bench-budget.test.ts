@@ -6,7 +6,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  Agent, AfterToolsEvent, BeforeModelCallEvent, DefaultModelRetryStrategy, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
+  Agent, AfterToolCallEvent, AfterToolsEvent, BeforeModelCallEvent, BeforeToolsEvent, DefaultModelRetryStrategy, FunctionTool, Message, Model, ModelThrottledError, TextBlock, ToolResultBlock, ToolUseBlock,
   DecisionModel, type DecisionCallOptions, type DecisionInput, type DecisionResult, type ModelStreamEvent, type Question, type StreamOptions,
 } from '@strands-agents/sdk';
 import { FakeWorld, fakeBot } from './fake-bot.js';
@@ -305,6 +305,80 @@ test('policy: a deadline between the tool calls of one action stops the rest', a
   await runPolicy(ep, new Answers(undefined, 'fell_tree_0'), PROFILES.decider, TASKS.logs16, body, still, { wait: async () => {}, timeoutSignal: () => c.signal });
   assert.deepEqual(ran, ['dig_vein'], 'collect_ground_items never started');
   assert.deepEqual([ep.steps, ep.budget_hit], [1, 'wall'], 'the action that ran is still a step');
+});
+
+/** One policy episode on the real Rig, capped at 2 s, that picks `action` at 1.999 s. `at` sees every tool call before it is dispatched. */
+async function pickedInTime(action: string, by: 'signal' | 'clock', at: (tool: string, args: Record<string, unknown>, expire: () => void, ran: string[]) => void, wait: (expire: () => void) => void = () => {}) {
+  const rig = rigWith();
+  const c = new AbortController();
+  const clock = { t: 0, now() { return this.t; } };
+  // 'clock': the time is up, but the signal's timer has not fired.
+  const expire = () => { if (by === 'signal') c.abort(new DOMException('timeout', 'TimeoutError')); else clock.t = 2.001; };
+  const state = rig.state.bind(rig);
+  rig.state = () => ({ ...state(), inv: { crafting_table: 1 } });
+  const ran: string[] = [];
+  const call = rig.call.bind(rig);
+  rig.call = async (tool, args = {}) => {
+    if (clock.t > 0) at(tool, args, expire, ran);
+    const out = await call(tool, args);
+    if (!READ_ONLY_TOOLS.has(tool) && !out.notRun) ran.push(tool);
+    return out;
+  };
+  const ep = episode('policy');
+  await runPolicy(ep, new Answers(() => { clock.t = 1.999; }, action), PROFILES.decider, capped('logs16', 2), rig, clock, { wait: async () => wait(expire), timeoutSignal: () => c.signal });
+  return { ep, ran };
+}
+
+for (const by of ['signal', 'clock'] as const) {
+  for (const action of ['explore_north', 'place_crafting_table', 'wait']) {
+    for (const [where, first] of [['while checking the world first', (tool: string) => READ_ONLY_TOOLS.has(tool)], ['as the first tool is dispatched', (tool: string) => !READ_ONLY_TOOLS.has(tool)]] as const) {
+      test(`policy: ${action} stopped by the ${by} ${where} is an answered call, not a step`, async () => {
+        const { ep, ran } = await pickedInTime(action, by, (tool, _args, expire) => { if (first(tool)) expire(); });
+        assert.deepEqual(ran, []);
+        assert.deepEqual([ep.steps, ep.actions_used, ep.actions, ep.budget_hit], [0, 0, ['timeout:no_effect'], 'wall']);
+        assert.deepEqual([ep.model_calls, ep.call_latencies_ms.length, ep.provider_errors, ep.error], [1, 1, {}, null]);
+        assert.ok(String(ep.decisions[0].check).includes(`'${action}' was chosen in time`));
+      });
+    }
+  }
+
+  test(`policy: an action interrupted by the ${by} after a tool started is still a step`, async () => {
+    // The first spot fails, and the time is over before the second is dispatched.
+    const place = await pickedInTime('place_crafting_table', by, (_tool, _args, expire, ran) => { if (ran.length === 1) expire(); });
+    assert.deepEqual(place.ran, ['place_block']);
+    // stop_moving ran, and the time is over during the wait that follows it.
+    const wait = await pickedInTime('wait', by, () => {}, (expire) => expire());
+    assert.deepEqual(wait.ran, ['stop_moving']);
+    for (const [action, { ep }] of Object.entries({ place_crafting_table: place, wait })) {
+      assert.deepEqual([ep.steps, ep.actions_used, ep.model_calls, ep.budget_hit], [1, 1, 1, 'wall'], action);
+      assert.match(ep.actions[0], new RegExp(`^${action}:`));
+    }
+  });
+
+  // 0.25 of a step is one model call: the turn then ends at that limit instead of being cancelled.
+  for (const maxSteps of [20, 0.25]) for (const name of ['stop_moving', 'get_status']) {
+    test(`agent: ${name} stopped by the ${by} before it starts is an answered call, not a step (${maxSteps * 4} calls allowed)`, async () => {
+      const rig = rigWith();
+      const c = new AbortController();
+      const clock = { t: 0, now() { return this.t; } };
+      const agent = buildAgent(new ToolCaller([[name]], () => { clock.t = 1.999; return undefined; }), rig.tools, 'test');
+      agent.addHook(BeforeToolsEvent, () => { if (by === 'signal') c.abort(); else clock.t = 2.001; });
+      const ep = episode('agent');
+      await runAgent(ep, agent, { ...capped('logs16', 2), maxSteps }, rig, clock, { timeoutSignal: () => c.signal });
+      assert.deepEqual(rig.toolCounts, {});
+      assert.deepEqual([ep.steps, ep.actions_used, ep.model_calls, ep.call_latencies_ms.length, ep.provider_errors, ep.error], [0, 0, 1, 1, {}, null]);
+    });
+  }
+}
+
+test('agent: a turn interrupted after a read-only tool ran is still a step', async () => {
+  const rig = rigWith();
+  const clock = { t: 0, now() { return this.t; } };
+  const agent = buildAgent(new ToolCaller([['get_status']]), rig.tools, 'test');
+  agent.addHook(AfterToolCallEvent, () => { clock.t = 2.001; });
+  const ep = episode('agent');
+  await runAgent(ep, agent, capped('logs16', 2), rig, clock, { timeoutSignal: never });
+  assert.deepEqual([rig.toolCounts, ep.steps, ep.actions_used, ep.model_calls, ep.budget_hit], [{ get_status: 1 }, 1, 0, 1, 'wall']);
 });
 
 test('waiting stops at the deadline', async () => {

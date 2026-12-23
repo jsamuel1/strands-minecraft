@@ -12,11 +12,11 @@
  * and only the end of the episode, after `loop_s` is taken, waits for the rest.
  * The agent arm gets at most 4 model calls per step, as v3.
  */
-import { Agent, AfterModelCallEvent, AfterToolsEvent, type DecisionModel, type Model, type ToolList } from '@strands-agents/sdk';
+import { Agent, AfterModelCallEvent, AfterToolsEvent, BeforeToolCallEvent, type DecisionModel, type Model, type ToolList } from '@strands-agents/sdk';
 import type { Body } from './body.js';
 import type { Task } from './tasks.js';
 import { GoalWatch } from './goal.js';
-import { budgetedModel, CALLS_PER_STEP, EpisodeBudget, limitsFor } from './budget.js';
+import { budgetedModel, CALLS_PER_STEP, EpisodeBudget, limitsFor, READ_ONLY_TOOLS } from './budget.js';
 import { PolicyBrain, type ContextProfile } from './policy.js';
 import { decisionRow, pct, recordCalls, recordLimits, recordProviderError, type Episode } from './episode.js';
 
@@ -147,6 +147,9 @@ export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body
   const budget = openBudget(ep, task, body);
   // Once the actions are spent, end the turn after its tools instead of buying another model call.
   agent.addHook(AfterToolsEvent, (e) => { if (budget.exhausted() === 'actions') e.endTurn = 'Action budget exhausted.'; });
+  // The budget refuses late acting calls. A late look around must not start either, or it would make a step of a
+  // turn that did nothing in time. The harness's own reads do not come through here: the verdict needs them.
+  agent.addHook(BeforeToolCallEvent, (e) => { if (READ_ONLY_TOOLS.has(e.toolUse.name) && budget.expired()) e.cancel = budget.refusal(e.toolUse.name); });
   const sentMs = instrumentAgent(ep, agent, budget);
   let terminalFailure = false;
   const t0 = clock.now();
@@ -186,8 +189,10 @@ export async function runAgent(ep: Episode, agent: Agent, task: Task, body: Body
       const actionAttempted = body.state().counters.toolCalls > toolCallsBefore;
       // Provider failure or deadline cancellation before any tool ran is not an
       // embodied step. If tools already ran, retain one world-checked step even
-      // when the invocation later fails or the deadline cancels the turn.
-      if (!actionAttempted && (invocationFailed || cancelled)) break;
+      // when the invocation later fails or the deadline cancels the turn. A turn
+      // on its last allowed model call ends at that limit, not as cancelled, so
+      // the deadline is read too.
+      if (!actionAttempted && (invocationFailed || cancelled || budget.expired())) break;
       ep.steps += 1;
       // A turn can start inside the budget and finish after it. A goal it reached
       // in time counts; one reached after the shared deadline does not.

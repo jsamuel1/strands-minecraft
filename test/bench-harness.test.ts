@@ -443,7 +443,7 @@ test('agent episode: a turn that reaches the goal after the wall deadline does n
   const clock = fakeClock();
   class LateAgentBody extends FakeBody {
     override async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
-      if (tool === 'act') { this.inv.oak_log = 16; clock.t = 3; return toOutcome('acted'); }
+      if (tool === 'act') { this.calls.push([tool, args]); this.inv.oak_log = 16; clock.t = 3; return toOutcome('acted'); }
       return super.call(tool, args);
     }
   }

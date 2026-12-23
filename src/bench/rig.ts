@@ -155,11 +155,15 @@ export class Rig implements Body {
     const t = this.tools.find((x) => x.toolSpec.name === tool);
     if (!t) return { ok: false, text: `No tool named '${tool}' on this body.`, data: null };
     this.inFlight += 1;
+    // Reading the world stays possible after the deadline: the final verdict needs it.
+    const budget = READ_ONLY_TOOLS.has(tool) ? null : this.budget;
+    const charged = budget?.actions;
     try {
-      // Reading the world stays possible after the deadline: the final verdict needs it.
-      const cancelSignal = READ_ONLY_TOOLS.has(tool) ? undefined : this.budget?.signal ?? undefined;
-      return toOutcome(await executeDirectTool(t, args, { cancelSignal }));
-    } catch (err) { return errorOutcome(err); } finally { this.inFlight -= 1; }
+      return toOutcome(await executeDirectTool(t, args, { cancelSignal: budget?.signal ?? undefined }));
+    } catch (err) {
+      // An acting call is charged as it starts. Direct calls run one at a time, so no charge means it never did.
+      return budget && budget.actions === charged ? { ...errorOutcome(err), notRun: true } : errorOutcome(err);
+    } finally { this.inFlight -= 1; }
   }
 
   stats(timeoutMs = 3_000): Promise<PlayerStats | null> {

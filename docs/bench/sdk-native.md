@@ -224,6 +224,13 @@ both with units that mean the same thing for a policy arm and an agent arm:
   The body's tools cannot be cancelled. One left running may
   still change the world until the body disconnects moments later. Nothing after
   the deadline is scored as a success.
+- **What is a step at the deadline.** A step needs a tool call that started in time.
+  If the deadline passes after the model's answer but before its first tool call starts,
+  neither arm records a step. The answered request still counts in the latency numbers and
+  the model-call budget, and a policy row keeps the decision as `timeout`, with the chosen
+  action named in `check`. A macro-action or an agent turn that the deadline interrupts
+  after a tool call started is a step. For an agent that includes a read-only call, and one
+  asked for after the deadline does not run.
 - **What still differs.** The harness looks around for a policy arm before each
   decision, at no action or model-call cost. An agent that wants to look around
   spends a model call on it. SDK throttle retries are not charged; a policy arm

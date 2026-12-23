@@ -16,6 +16,8 @@ export interface ToolOutcome {
   ok: boolean;
   text: string;
   data: unknown;
+  /** True when the call was refused before it reached the tool (deadline or cap): nothing was started. */
+  notRun?: true;
 }
 
 export const short = (o: ToolOutcome, limit = 400) => {
