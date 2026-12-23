@@ -5,7 +5,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Agent, FunctionTool, Model, ToolResultBlock, type JSONValue, type Message, type ModelStreamEvent, type StreamOptions, type ToolContext } from '@strands-agents/sdk';
+import { Agent, FunctionTool, JsonBlock, Model, TextBlock, ToolResultBlock, ToolStreamEvent, type JSONValue, type Message, type ModelStreamEvent, type StreamOptions, type ToolContext } from '@strands-agents/sdk';
 import { FakeWorld, fakeBot } from './fake-bot.js';
 import { Rig, probeBlocks, countingTools } from '../src/bench/rig.js';
 import type { LiveBody } from '../src/body.js';
@@ -151,6 +151,31 @@ test('rig: direct invoke remains one counted call and preserves optional context
   assert.equal(seen, context);
   assert.deepEqual(counters, { toolCalls: 1, toolErrors: 0 });
   assert.deepEqual(per, { direct: 1 });
+});
+
+test('rig.call: a stream-only SDK Tool runs through Tool.stream and counts once', async () => {
+  const rig = rigFor(new FakeWorld());
+  const streamOnly = (status: 'success' | 'error') => ({
+    name: `so_${status}`, description: '',
+    toolSpec: { name: `so_${status}`, description: '', inputSchema: { type: 'object' as const } },
+    async *stream(context: ToolContext) {
+      yield new ToolStreamEvent({ data: 'tick' });
+      return status === 'success'
+        ? new ToolResultBlock({ status, toolUseId: context.toolUse.toolUseId, content: [new JsonBlock({ json: { echoed: context.toolUse.input } })] })
+        : new ToolResultBlock({ status, toolUseId: context.toolUse.toolUseId, content: [new TextBlock('Error: nope')], error: new Error('nope') });
+    },
+  });
+  const extra = countingTools([streamOnly('success'), streamOnly('error')], rig.counters, rig.toolCounts);
+  (rig.tools as unknown[]).push(...extra);
+  const before = rig.counters.toolCalls;
+  const ok = await rig.call('so_success', { a: 1 });
+  assert.deepEqual(ok, { ok: true, text: '{"echoed":{"a":1}}', data: { echoed: { a: 1 } } });
+  const bad = await rig.call('so_error');
+  assert.equal(bad.ok, false);
+  assert.equal(bad.text, 'nope');
+  assert.doesNotMatch(bad.text, /cannot be invoked directly/);
+  assert.equal(rig.counters.toolCalls - before, 2);
+  assert.equal(rig.counters.toolErrors, 1);
 });
 
 test('rig: the block probe reads world truth (solid = full collision box) and caps the batch', () => {

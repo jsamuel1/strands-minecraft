@@ -19,6 +19,7 @@ import type { InvokableTool, Tool, ToolContext, ToolResultBlock, ToolStreamGener
 import type { LiveBody } from '../body.js';
 import { allTools } from '../tools/index.js';
 import { guardTools } from '../tools/connection-guard.js';
+import { executeDirectTool } from '../tools/sdk-exec.js';
 import { startSentinel, type SentinelHandle } from '../sentinel.js';
 import { startReflexes, type ReflexHandle } from '../reflexes.js';
 import { legs, registerLegs } from '../legs.js';
@@ -127,10 +128,7 @@ export class Rig implements Body {
     if (!t) return { ok: false, text: `No tool named '${tool}' on this body.`, data: null };
     this.inFlight += 1;
     try {
-      if (typeof t.invoke !== 'function') {
-        return { ok: false, text: `Tool '${tool}' cannot be invoked directly.`, data: null };
-      }
-      return toOutcome(await t.invoke(args));
+      return toOutcome(await executeDirectTool(t, args));
     } catch (err) { return errorOutcome(err); } finally { this.inFlight -= 1; }
   }
 
