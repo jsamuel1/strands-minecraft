@@ -2,8 +2,9 @@
  * 🩸 The body's own rails — pain, hunger, death — wired per connection.
  *
  * These lived inline in index.ts. They moved here when the brain got a second
- * home (the benchmark harness in src/bench/, which drives a body in-process):
- * both need the SAME pain/hunger/death facts, and two copies
+ * home (the benchmark harness in src/bench/, which drives a body in-process,
+ * and the Python brain, which drives it through the MCP sidecar in sidecar.ts):
+ * every brain needs the SAME pain/hunger/death facts, and two copies
  * of a death handler is how #35's repeat-grave rail went silent once already.
  *
  * Nothing here buys a model turn by itself. Every rail hands its facts to the

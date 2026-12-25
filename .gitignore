@@ -9,3 +9,4 @@ mc-data/
 node_modules/
 instances/*.env
 instances/*.pid
+.agents/
