@@ -9,16 +9,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DecisionModel, FunctionTool, Model, ModelError, type DecisionCallOptions, type DecisionInput, type DecisionResult, type Question, type StreamOptions, type Message } from '@strands-agents/sdk';
-import type { Body, BodyEvent, BodySnapshot, ToolOutcome, Vec } from '../src/bench/body.js';
+import type { Body, BodyEvent, BodySnapshot, PlayerStats, ToolOutcome, Vec } from '../src/bench/body.js';
 import { toOutcome } from '../src/bench/body.js';
-import { candidates, decisionState, dropEmpty, buildQuestions, PolicyBrain, PROFILES, pyJson, stepOutcome, cleanOutcome, formatEvents, boxPlan, type Observation, type Step } from '../src/bench/policy.js';
+import { candidates, decisionState, dropEmpty, buildQuestions, PolicyBrain, PROFILES, stepOutcome, cleanOutcome, formatEvents, boxPlan, type Observation, type Step } from '../src/bench/policy.js';
 import { checkAction, toolReason, type Snapshot } from '../src/bench/verify.js';
+import { GoalWatch } from '../src/bench/goal.js';
+import { pyJson, type EpisodeBudget } from '../src/bench/budget.js';
 import { SUITE, TASKS, UNCAPPED_STEPS, applyMarks } from '../src/bench/tasks.js';
 import { runPolicy, runAgent, buildAgent, type Clock } from '../src/bench/loops.js';
-import { BENCH_BODY_ENV } from '../src/bench/runner.js';
+import { BENCH_BODY_ENV, runEpisode } from '../src/bench/runner.js';
 import { countingTools } from '../src/bench/rig.js';
 import { newEpisode, pct } from '../src/bench/episode.js';
-import { table } from '../src/bench/report.js';
+import { loadRun, table } from '../src/bench/report.js';
 import { resolveOut, createFreshRunOutput, prepareRunOutput, parseArgs, buildRunManifest, episodeEnv } from '../src/bench/cli.js';
 import { dockerRunArgs, World } from '../src/bench/world.js';
 import { SelfHostedDecisionModel } from '../src/bench/decider.js';
@@ -34,6 +36,9 @@ class FakeBody implements Body {
   calls: Array<[string, Record<string, unknown>]> = [];
   events: BodyEvent[] = [];
   busy: boolean[] = [];
+  budget: EpisodeBudget | null = null;
+  /** What the server says this player crafted. */
+  server: PlayerStats = { crafted: {} };
   /** dig_vein reports success text but the world can be told to give nothing (a "transport ok, no effect" case). */
   digGives = 5;
 
@@ -41,6 +46,7 @@ class FakeBody implements Body {
     return { pos: { ...this.pos }, health: 20, food: 20, inv: { ...this.inv }, foodPortions: 0, timeOfDay: this.time, isDay: this.time < 13000, threats: [], counters: { toolCalls: this.calls.length, toolErrors: 0, deaths: this.deaths, reconnects: 0 } };
   }
   async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
+    if (this.budget && !this.budget.tryAction(tool)) return { ok: false, text: `Action budget exhausted: '${tool}' was not run.`, data: null };
     this.calls.push([tool, args]);
     if (tool === 'find_blocks') {
       const name = String(args.name);
@@ -60,7 +66,9 @@ class FakeBody implements Body {
   }
   blocks(ps: Vec[]) { return ps.map((p) => ({ ...p, name: 'air', solid: false })); }
   drainEvents() { const e = this.events; this.events = []; return e; }
+  async stats(): Promise<PlayerStats | null> { return structuredClone(this.server); }
   setBusy(b: boolean) { this.busy.push(b); }
+  setBudget(b: EpisodeBudget) { this.budget = b; }
 }
 
 /** A native DecisionModel that answers from a script and records every request. */
@@ -85,7 +93,7 @@ function obs(body: FakeBody, extra: Partial<Observation> = {}): Observation {
   return { state: body.state(), trees: body.trees, stone: [], coal: [], iron: [], tables: [], furnaces: [], entities: [], drops: 0, standingOn: 'grass_block', events: [], ...extra };
 }
 
-const snap = (o: Partial<Snapshot> = {}): Snapshot => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, food: 20, tablesNear: 0, hostiles: {}, solid: new Set(), t: 0, ...o });
+const snap = (o: Partial<Snapshot> = {}): Snapshot => ({ inv: {}, pos: { x: 0, y: 64, z: 0 }, food: 20, tablesNear: 0, spots: {}, hostiles: {}, solid: new Set(), t: 0, ...o });
 
 // ── verdicts come from the world ─────────────────────────────────────────────
 
@@ -113,7 +121,13 @@ test('verdict: shelter sealed = every plan position solid, whatever fills it; pa
 test('verdict: craft, table, explore, eat, wait and unknown actions', () => {
   assert.equal(checkAction('craft_wooden_pickaxe', {}, snap(), snap({ inv: { wooden_pickaxe: 1 } })).verdict, 'done');
   assert.equal(checkAction('craft_wooden_pickaxe', {}, snap(), snap(), 'Missing materials: 2 sticks').reason, 'Missing materials: 2 sticks');
-  assert.equal(checkAction('place_crafting_table', {}, snap({ tablesNear: 0 }), snap({ tablesNear: 1 })).verdict, 'done');
+  const placed = (a: string, b: string) => checkAction('place_crafting_table', {}, snap({ spots: { '1,64,0': 'air', '0,64,1': a } }), snap({ tablesNear: 1, spots: { '1,64,0': 'air', '0,64,1': b } })).verdict;
+  assert.equal(placed('air', 'crafting_table'), 'done');
+  assert.equal(placed('crafting_table', 'crafting_table'), 'no_effect', 'a table that was already there is not one you placed');
+  assert.equal(placed('air', 'air'), 'no_effect', 'nor is one that is merely near');
+  assert.equal(placed('unloaded', 'crafting_table'), 'unverified', 'it may have been there before');
+  assert.equal(placed('air', 'unloaded'), 'unverified', 'a spot nobody can see is not a failed placement');
+  assert.equal(checkAction('walk_to_table', {}, snap(), snap({ tablesNear: 1 })).verdict, 'done', 'being in reach is what walking there is for');
   assert.equal(checkAction('explore_north', { minMove: 8 }, snap(), snap({ pos: { x: 0, y: 64, z: -5 } })).verdict, 'no_effect');
   assert.equal(checkAction('eat', {}, snap({ food: 10 }), snap({ food: 14 })).verdict, 'done');
   assert.equal(checkAction('wait', {}, snap(), snap()).verdict, 'waited');
@@ -197,7 +211,7 @@ test('policy episode: success is the world goal check, not the model; decisions 
   const model = new ScriptedModel((c) => (c.includes('fell_tree_0') ? 'fell_tree_0' : 'wait'));
   const clock = fakeClock();
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 'scripted', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, {}, clock, { wait: noWait });
+  await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, clock, { wait: noWait });
   assert.equal(ep.success, true);
   assert.equal(ep.steps, 4, '4 × 5 logs ≥ 16');
   assert.deepEqual(ep.final_inventory, {}, 'the runner, not the loop, fills final_inventory');
@@ -212,18 +226,20 @@ test('policy episode: success is the world goal check, not the model; decisions 
   assert.equal(typeof model.seen[0].state, 'string');
   const sent = JSON.parse(model.seen[0].state as string);
   assert.equal(sent.goal, TASKS.logs16.goal);
-  assert.equal(sent.budget.step_cap, 20);
+  assert.deepEqual([sent.budget.action_cap, sent.budget.model_call_cap], [80, 80]);
 });
 
-test('policy episode: a model that claims success while the world shows none does not succeed (step cap binds)', async () => {
+test('policy episode: a model that claims success while the world shows none does not succeed (action cap binds)', async () => {
   const b = new FakeBody();
   b.digGives = 0;
   const model = new ScriptedModel(() => 'fell_tree_0');
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, {}, fakeClock(), { wait: noWait });
+  await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, fakeClock(), { wait: noWait });
   assert.equal(ep.success, false);
-  assert.equal(ep.steps, TASKS.logs16.maxSteps);
-  assert.equal(ep.cap_hit, 'steps');
+  assert.equal(ep.actions_used, 80, 'dig_vein + collect_ground_items = 2 actions a step; perception is free');
+  assert.equal(ep.steps, 40);
+  assert.equal(b.calls.filter(([t]) => t === 'dig_vein' || t === 'collect_ground_items').length, 80, 'the body ran exactly the cap');
+  assert.deepEqual([ep.cap_hit, ep.budget_hit], ['steps', 'actions']);
   assert.ok(ep.decisions.every((d) => d.verdict === 'no_effect' && d.transport_ok === true), 'transport ok, world says no effect');
   const later = JSON.parse(model.seen[1].state as string);
   assert.equal(later.recent_actions[0].verdict, 'no_effect', 'the model is told the truth, never "ok"');
@@ -236,8 +252,8 @@ test('policy episode: the wall-clock cap binds before the next decision', async 
   const clock = fakeClock();
   const model = new ScriptedModel(() => { clock.t += 100; return 'fell_tree_0'; });
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, {}, clock, { wait: noWait });
-  assert.equal(ep.steps, 5, '420 s cap: steps start at 0,100,200,300,400; 500 ≥ 420 stops');
+  await runPolicy(ep, model, PROFILES.decider, TASKS.logs16, b, clock, { wait: noWait });
+  assert.deepEqual([ep.model_calls, ep.steps], [5, 4], '420 s cap: the fifth answer, asked at 400, arrives at 500 and must not act');
   assert.equal(ep.cap_hit, 'wall');
 });
 
@@ -254,7 +270,7 @@ test('policy episode: an action that reaches the goal after the wall deadline do
   const late = new LateBody();
   late.digGives = 16;
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runPolicy(ep, new ScriptedModel(() => 'fell_tree_0'), PROFILES.decider, { ...TASKS.logs16, maxWallS: 2 }, late, {}, clock, { wait: noWait });
+  await runPolicy(ep, new ScriptedModel(() => 'fell_tree_0'), PROFILES.decider, { ...TASKS.logs16, maxWallS: 2 }, late, clock, { wait: noWait });
   assert.equal(ep.success, false, 'world goal reached, but only after the shared wall cap');
   assert.equal(ep.progress, 1, 'late world effect remains observable');
   assert.equal(ep.cap_hit, 'wall');
@@ -280,14 +296,14 @@ test('policy episode: each native decision receives the remaining wall budget as
   const model = new SignalModel();
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
   const timeoutMs: number[] = [];
-  await runPolicy(ep, model, PROFILES.decider, { ...TASKS.logs16, maxSteps: 2, maxWallS: 2 }, b, {}, clock, {
+  await runPolicy(ep, model, PROFILES.decider, { ...TASKS.logs16, maxSteps: 1, maxWallS: 3 }, b, clock, {
     wait: noWait,
     timeoutSignal: (ms) => { timeoutMs.push(ms); return new AbortController().signal; },
   });
   assert.equal(model.signals.length, 2);
-  assert.deepEqual(timeoutMs, [2000, 1000], 'remaining wall budget reaches each native decision');
+  assert.deepEqual(timeoutMs, [3000, 2000], 'remaining wall budget reaches each native decision');
   assert.ok(model.signals.every((s) => !s.aborted));
-  assert.equal(ep.cap_hit, 'steps');
+  assert.deepEqual([ep.actions_used, ep.budget_hit], [4, 'actions']);
 });
 
 test('policy episode: episode-owned decision cancellation is a wall cap, not a provider failure', async () => {
@@ -300,7 +316,7 @@ test('policy episode: episode-owned decision cancellation is a wall cap, not a p
   }
   const b = new FakeBody();
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'wood_tools', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runPolicy(ep, new Cancelled(), PROFILES.decider, { ...TASKS.wood_tools, maxWallS: 2 }, b, {}, fakeClock(), {
+  await runPolicy(ep, new Cancelled(), PROFILES.decider, { ...TASKS.wood_tools, maxWallS: 2 }, b, fakeClock(), {
     wait: noWait,
     timeoutSignal: () => controller.signal,
   });
@@ -318,12 +334,12 @@ test('policy episode: a terminal decision-model failure is recorded once without
   class Broken extends DecisionModel { protected async _ask(): Promise<never> { const e = new Error('HTTP 503'); e.name = 'ModelThrottledError'; throw e; } }
   const b = new FakeBody();
   const ep = newEpisode({ run_id: 'r', arm: 'fake', kind: 'policy', model_label: 's', task: 'wood_tools', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runPolicy(ep, new Broken(), PROFILES.decider, { ...TASKS.wood_tools, maxSteps: 2 }, b, {}, fakeClock(), { wait: noWait });
+  await runPolicy(ep, new Broken(), PROFILES.decider, { ...TASKS.wood_tools, maxSteps: 2 }, b, fakeClock(), { wait: noWait });
   assert.equal(ep.steps, 0, 'provider failed before any embodied action');
   assert.equal(ep.model_calls, 1, 'terminal provider failure does not retry until the action cap');
   assert.equal(ep.provider_errors.ModelThrottledError, 1);
   assert.equal(ep.throttles, 1);
-  assert.equal(ep.latency_p50_ms, null, 'failed calls are not latency samples');
+  assert.equal(ep.call_latencies_ms.length, 1, 'a failed call was sent, so its time counts, as for an agent');
   assert.equal(ep.cap_hit, null, 'provider failure is not a step or wall cap');
   assert.ok(!b.calls.some(([t]) => t === 'dig_vein'));
   const b2 = new FakeBody();
@@ -338,6 +354,7 @@ test('agent episode: episode-owned cancellation before a tool is a zero-step wal
   const b = new FakeBody();
   const controller = new AbortController();
   const agent = {
+    model: {},
     addHook: () => {},
     invoke: async (_prompt: string, options: { cancelSignal: AbortSignal }) => {
       assert.equal(options.cancelSignal, controller.signal);
@@ -346,7 +363,7 @@ test('agent episode: episode-owned cancellation before a tool is a zero-step wal
     },
   } as unknown as ReturnType<typeof buildAgent>;
   const ep = newEpisode({ run_id: 'r', arm: 'agent', kind: 'agent', model_label: 'cancelled', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runAgent(ep, agent, TASKS.logs16, b, {}, fakeClock(), { timeoutSignal: () => controller.signal });
+  await runAgent(ep, agent, TASKS.logs16, b, fakeClock(), { timeoutSignal: () => controller.signal });
   assert.equal(ep.steps, 0, 'deadline fired before any embodied action');
   assert.equal(ep.cap_hit, 'wall');
   assert.deepEqual(ep.provider_errors, {}, 'episode timeout is not blamed on provider');
@@ -366,7 +383,7 @@ test('agent episode: real SDK model-stream cancellation is wall cap without prov
     }
   }
   const ep = newEpisode({ run_id: 'r', arm: 'agent', kind: 'agent', model_label: 'cancelled', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runAgent(ep, buildAgent(new CancelledModel(), [], 'test'), TASKS.logs16, new FakeBody(), {}, fakeClock(), {
+  await runAgent(ep, buildAgent(new CancelledModel(), [], 'test'), TASKS.logs16, new FakeBody(), fakeClock(), {
     timeoutSignal: () => controller.signal,
   });
   assert.equal(ep.steps, 0);
@@ -411,7 +428,7 @@ test('agent episode: real SDK stream tool is counted and retained when wall canc
   }
   const tools = countingTools([action], counters, per);
   const ep = newEpisode({ run_id: 'r', arm: 'agent', kind: 'agent', model_label: 'tool-then-cancel', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runAgent(ep, buildAgent(new ToolThenCancelModel(), tools, 'test'), { ...TASKS.logs16, maxWallS: 2 }, b, {}, clock, {
+  await runAgent(ep, buildAgent(new ToolThenCancelModel(), tools, 'test'), { ...TASKS.logs16, maxWallS: 2 }, b, clock, {
     timeoutSignal: () => controller.signal,
   });
   assert.equal(ep.steps, 1, 'one real embodied action remains after cancellation');
@@ -426,7 +443,7 @@ test('agent episode: a turn that reaches the goal after the wall deadline does n
   const clock = fakeClock();
   class LateAgentBody extends FakeBody {
     override async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
-      if (tool === 'act') { this.inv.oak_log = 16; clock.t = 3; return toOutcome('acted'); }
+      if (tool === 'act') { this.calls.push([tool, args]); this.inv.oak_log = 16; clock.t = 3; return toOutcome('acted'); }
       return super.call(tool, args);
     }
   }
@@ -434,6 +451,7 @@ test('agent episode: a turn that reaches the goal after the wall deadline does n
   const timeoutMs: number[] = [];
   const signal = new AbortController().signal;
   const agent = {
+    model: {},
     addHook: () => {},
     invoke: async (_prompt: string, options: { cancelSignal: AbortSignal }) => {
       assert.equal(options.cancelSignal, signal);
@@ -442,7 +460,7 @@ test('agent episode: a turn that reaches the goal after the wall deadline does n
     },
   } as unknown as ReturnType<typeof buildAgent>;
   const ep = newEpisode({ run_id: 'r', arm: 'agent', kind: 'agent', model_label: 'late', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runAgent(ep, agent, { ...TASKS.logs16, maxWallS: 2 }, b, {}, clock, {
+  await runAgent(ep, agent, { ...TASKS.logs16, maxWallS: 2 }, b, clock, {
     timeoutSignal: (ms) => { timeoutMs.push(ms); return signal; },
   });
   assert.deepEqual(timeoutMs, [2000], 'remaining wall budget reaches the agent invocation');
@@ -461,7 +479,7 @@ test('agent episode: a terminal model failure is recorded once and stops before 
   }
   const b = new FakeBody();
   const ep = newEpisode({ run_id: 'r', arm: 'agent', kind: 'agent', model_label: 'broken', task: 'logs16', episode: 1, seed: '1', mc_version: 'x', brain_commit: null, strands_sdk: '1.24.0' });
-  await runAgent(ep, buildAgent(new BrokenModel(), [], 'test'), { ...TASKS.logs16, maxSteps: 4 }, b, {}, fakeClock());
+  await runAgent(ep, buildAgent(new BrokenModel(), [], 'test'), { ...TASKS.logs16, maxSteps: 4 }, b, fakeClock());
   assert.equal(ep.steps, 0, 'provider failed before any embodied tool action');
   assert.equal(ep.model_calls, 1);
   assert.equal(ep.provider_errors.ModelError, 1);
@@ -474,22 +492,61 @@ test('agent episode: a terminal model failure is recorded once and stops before 
 test('task suite is v3\'s: ids, step caps and wall caps', () => {
   assert.deepEqual(SUITE.map((t) => [t.id, t.maxSteps, t.maxWallS]), [['logs16', 20, 420], ['wood_tools', 24, 480], ['cobble8', 32, 600], ['iron1', 48, 900], ['night', UNCAPPED_STEPS, 660]]);
   assert.deepEqual(TASKS.night.setup, ['time set 12500', 'difficulty easy']);
-  const m = {};
-  assert.equal(applyMarks({ inv: { wooden_pickaxe: 1 }, timeOfDay: 1000, counters: { deaths: 0 } }, m, 1)._placedTable, false, 'a table present at the start does not count');
-  assert.equal(applyMarks({ inv: { wooden_pickaxe: 1 }, timeOfDay: 1000, counters: { deaths: 0 } }, m, 2)._placedTable, true);
-  assert.deepEqual(TASKS.wood_tools.check(applyMarks({ inv: { wooden_pickaxe: 1 }, timeOfDay: 1000, counters: { deaths: 0 } }, m, 2)), [true, 1]);
   const n = {};
-  applyMarks({ inv: {}, timeOfDay: 14000, counters: { deaths: 0 } }, n, 0);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 0 } }, n, 0))[0], true);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 1 } }, n, 0))[0], false);
+  applyMarks({ inv: {}, timeOfDay: 14000, counters: { deaths: 0 } }, n, {});
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 0 } }, n, {}))[0], true);
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 500, counters: { deaths: 1 } }, n, {}))[0], false);
   const longTurn = {};
-  applyMarks({ inv: {}, timeOfDay: 12500, counters: { deaths: 0 } }, longTurn, 0);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 999, counters: { deaths: 0 } }, longTurn, 0))[0], true,
+  applyMarks({ inv: {}, timeOfDay: 12500, counters: { deaths: 0 } }, longTurn, {});
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 999, counters: { deaths: 0 } }, longTurn, {}))[0], true,
     'one long turn spanning dusk through clock wrap still proves night passed');
+  const day = (timeOfDay: number | null) => ({ inv: {}, timeOfDay, counters: { deaths: 0 } });
+  const gap = {};
+  applyMarks(day(18000), gap, {});
+  const missing = TASKS.night.check(applyMarks(day(null), gap, {}));
+  assert.equal(missing[0], false, 'a missing clock is not dawn');
+  assert.equal(missing[1], 0.5, 'progress holds at the last tick seen');
+  assert.equal(TASKS.night.check(applyMarks(day(23900), gap, {}))[0], false, 'still night after the gap');
+  applyMarks(day(null), gap, {});
+  assert.deepEqual(TASKS.night.check(applyMarks(day(200), gap, {})), [true, 1], 'a real wrap after a gap counts');
+  for (const morning of [1200, 1700]) {
+    const late = {};
+    applyMarks(day(18000), late, {});
+    assert.deepEqual(TASKS.night.check(applyMarks(day(morning), late, {})), [true, 1], `first morning read at ${morning} still proves the night passed`);
+  }
+  const dusk = {};
+  applyMarks(day(12001), dusk, {});
+  assert.equal(TASKS.night.check(applyMarks(day(11999), dusk, {}))[0], false, 'clock jitter at nightfall is not a morning');
+  const neverRead = {};
+  applyMarks(day(null), neverRead, {});
+  assert.equal(TASKS.night.check(applyMarks(day(500), neverRead, {}))[0], false, 'morning alone, with no night seen, proves nothing');
   const backwardsJitter = {};
-  applyMarks({ inv: {}, timeOfDay: 5000, counters: { deaths: 0 } }, backwardsJitter, 0);
-  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 4999, counters: { deaths: 0 } }, backwardsJitter, 0))[0], false,
+  applyMarks({ inv: {}, timeOfDay: 5000, counters: { deaths: 0 } }, backwardsJitter, {});
+  assert.equal(TASKS.night.check(applyMarks({ inv: {}, timeOfDay: 4999, counters: { deaths: 0 } }, backwardsJitter, {}))[0], false,
     'a small backwards clock adjustment is not a night wrap');
+});
+
+test('wood_tools: only what the server says this player crafted counts', async () => {
+  const b = new FakeBody();
+  const check = async () => {
+    const g = new GoalWatch(TASKS.wood_tools, b, () => 0);
+    await g.settle();
+    g.stop();
+    return [g.reachedAt !== null, g.progress];
+  };
+  b.inv = { wooden_pickaxe: 1 };
+  b.server.crafted = { wooden_pickaxe: 1 };
+  await check();
+  b.tables = 1;
+  assert.deepEqual(await check(), [false, 0.5], 'walking up to an existing table is not crafting one');
+  b.inv.crafting_table = 1;
+  assert.equal((await check())[0], false, 'nor is picking one up');
+  b.server.crafted.crafting_table = 1;
+  b.inv = {};
+  assert.deepEqual(await check(), [true, 1], 'made is made, wherever the items are now');
+  b.server.crafted = {};
+  b.inv = { crafting_table: 1, wooden_pickaxe: 1 };
+  assert.equal((await check())[0], false, 'found tools do not satisfy a crafting goal');
 });
 
 test('reset is reproducible: fixed image tag, version, seed, tmpfs world, localhost-only ports', () => {
@@ -511,13 +568,74 @@ test('pct matches Python statistics.quantiles(method="inclusive")', () => {
   assert.equal(pct([10, 20, 30, 40, 50], 95), 48);
 });
 
+const reportRow = (o: Record<string, unknown>) => ({ _run: 'r', arm: 'decider', task: 'logs16', harness: 'sdk-native-v1', brain_commit: 'abc', strands_sdk: '1.24.0', success: true, error: null, model_calls: 4, decide_s: 1, loop_s: 50, cap_hit: null, ...o });
+const V2 = { harness: 'sdk-native-v2', action_budget: 80, model_call_budget: 80, state_chars_budget: 7500, wall_budget_s: 420, actions_used: 10 };
+
 test('report: median (min–max), budget stars, infra kept out of fail', () => {
-  const row = (o: Record<string, unknown>) => ({ _run: 'r', arm: 'decider', task: 'logs16', harness: 'sdk-native-v1', brain_commit: 'abc', strands_sdk: '1.24.0', success: true, error: null, model_calls: 4, decide_s: 1, loop_s: 50, cap_hit: null, ...o });
-  const t = table([row({}), row({ success: false, model_calls: 20, loop_s: 100, cap_hit: 'steps' }), row({ error: 'docker: boom' })]);
-  assert.match(t, /\| decider \| r \| logs16 \| 3 \| 1 \| 1\+1 infra \| 12 \(4–20\*\) \| 1\.0 \(1\.0–1\.0\) \| 75 \(50–100\) \| 1\.3% \|/);
+  const t = table([reportRow({}), reportRow({ success: false, model_calls: 20, loop_s: 100, cap_hit: 'steps' }), reportRow({ error: 'docker: boom' })]);
+  assert.match(t, /\| decider \| r \| sdk-native-v1 \| logs16 \| not recorded \| 3 \| 1 \| 1\+1 infra \| 12 \(4–20\*\) \| – \| 1\.0 \(1\.0–1\.0\) \| 75 \(50–100\) \| 1\.3% \|/);
   assert.match(t, /Harness: sdk-native-v1@abc sdk 1\.24\.0/);
-  const sparse = table([{ _run: 'r', arm: 'decider', task: 'night', success: false, error: 'episode process exited SIGKILL without a row', harness: 'sdk-native-v1' }]);
-  assert.match(sparse, /\| decider \| r \| night \| 1 \| 0 \| 0\+1 infra \| – \| – \| – \| – \|/, 'a lost episode is shown, never dropped');
+  assert.match(t, /did not have equal budgets/);
+  const u = table([reportRow(V2), reportRow({ ...V2, success: false, model_calls: 30, actions_used: 80, cap_hit: 'steps', budget_hit: 'actions' })]);
+  assert.match(u, /\| 17 \(4–30\) \| 45 \(10–80\*\) \|/, 'the star is on the budget that ran out');
+  assert.match(u, /\| logs16 \| 80\/80\/7500\/420 \| 2 \|/);
+  assert.doesNotMatch(u, /did not have equal budgets/);
+  const sparse = table([reportRow({ task: 'night', success: false, error: 'episode process exited SIGKILL without a row' })]);
+  assert.match(sparse, /\| decider \| r \| sdk-native-v1 \| night \| not recorded \| 1 \| 0 \| 0\+1 infra \| – \| – \| – \| – \| – \|/, 'a lost episode is shown, never dropped');
+});
+
+test('report: runs that share a directory name, a harness or a budget are never pooled', () => {
+  const root = mkdtempSync(join(tmpdir(), 'mcbench-report-'));
+  const write = (dir: string, rows: object[], manifest?: object) => {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, dir, 'episodes.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n'));
+    if (manifest) writeFileSync(join(root, dir, 'run.json'), JSON.stringify(manifest));
+    return loadRun(join(root, dir));
+  };
+  const plain = (o: object) => { const { _run, ...rest } = reportRow(o as Record<string, unknown>); return rest; };
+  try {
+    const t = table([
+      ...write('old/smoke', [plain({})], { task_budgets: { logs16: { steps: 20, wall_s: 420 } } }),
+      ...write('new/smoke', [plain(V2), plain({ ...V2, state_chars_budget: 9000 })]),
+      ...write('again/smoke', [plain(V2)]),
+    ]);
+    const lines = t.split('\n').filter((l) => l.startsWith('| decider'));
+    assert.deepEqual(lines.map((l) => l.split(' | ').slice(1, 6)), [
+      ['old/smoke', 'sdk-native-v1', 'logs16', '20 steps/420', '1'],
+      ['new/smoke', 'sdk-native-v2', 'logs16', '80/80/7500/420', '1'],
+      ['new/smoke', 'sdk-native-v2', 'logs16', '80/80/9000/420', '1'],
+      ['again/smoke', 'sdk-native-v2', 'logs16', '80/80/7500/420', '1'],
+    ], 'each row names its own budget, from the run and not from today\'s defaults');
+    assert.match(lines[1], /\| 10 \(10–10\) \|/, 'v2 action counts are shown');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('report: an episode that failed before its budget was set stays with its run', () => {
+  const manifest = { task_budgets: { logs16: { actions: 80, model_calls: 80, state_chars: 7500, wall_s: 420 }, night: { actions: null, model_calls: null, state_chars: 7500, wall_s: 660 } } };
+  const unset = { harness: 'sdk-native-v2', action_budget: null, model_call_budget: null, state_chars_budget: null, wall_budget_s: null, actions_used: null, success: false, error: 'Error: never became healthy', _manifest: manifest };
+  const night = { ...V2, task: 'night', action_budget: null, model_call_budget: null, wall_budget_s: 660, _manifest: manifest };
+  const lines = table([reportRow({ ...V2, _manifest: manifest }), reportRow(unset), reportRow(night), reportRow({ ...unset, task: 'night' })]).split('\n').filter((l) => l.startsWith('| decider'));
+  assert.deepEqual(lines.map((l) => l.split(' | ').slice(3, 8)), [
+    ['logs16', '80/80/7500/420', '2', '1', '0+1 infra'],
+    ['night', '∞/∞/7500/660', '2', '1', '0+1 infra'],
+  ]);
+});
+
+test('an episode records its budget before the world starts', async () => {
+  const start = World.prototype.start;
+  const stop = World.prototype.stop;
+  try {
+    World.prototype.start = async () => { throw new Error('never became healthy'); };
+    World.prototype.stop = async () => {};
+    const ep = await runEpisode({ runId: 'r', arm: { kind: 'policy', arm: 'decider', label: 'm', profile: PROFILES.decider, model: () => { throw new Error('unused'); } }, task: TASKS.logs16, n: 1, ports: [1, 2] });
+    assert.match(ep.error!, /never became healthy/);
+    assert.deepEqual([ep.action_budget, ep.model_call_budget, ep.state_chars_budget, ep.wall_budget_s], [80, 80, 7500, 420]);
+  } finally {
+    World.prototype.start = start;
+    World.prototype.stop = stop;
+  }
 });
 
 test('results guard: new results only under bench-results/sdk-native; v3 results and existing run dirs are refused', () => {
@@ -579,12 +697,12 @@ test('failed image preflight never deletes unexpected scored state', async () =>
 test('run manifest records resolved world, budgets, policy profile and forced body configuration', async () => {
   const digest = 'itzg/minecraft-server@sha256:abc123';
   const m = buildRunManifest({ runId: 'r', arms: ['decider', 'agent'], tasks: ['logs16'], n: 2, startedAt: '2026-11-09T00:00:00Z', argv: ['run'], resolvedImage: digest });
-  assert.equal(m.harness, 'sdk-native-v1');
+  assert.equal(m.harness, 'sdk-native-v2');
   assert.equal(m.world.seed, '8675309');
   assert.equal(m.world.resolved_image, digest);
   assert.equal(episodeEnv(digest, { KEEP: 'yes', BENCH_MC_IMAGE: 'moving:latest' }).BENCH_MC_IMAGE, digest,
     'child episodes run the immutable image recorded by the parent manifest');
-  assert.deepEqual(m.task_budgets.logs16, { steps: 20, wall_s: 420 });
+  assert.deepEqual(m.task_budgets.logs16, { actions: 80, model_calls: 80, state_chars: 7500, wall_s: 420 });
   assert.equal(m.policy.profiles.decider.stateChars, PROFILES.decider.stateChars);
   assert.equal('agent' in m.policy.profiles, false);
   assert.deepEqual(m.body.env, BENCH_BODY_ENV);

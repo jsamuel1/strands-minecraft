@@ -9,11 +9,15 @@
  * have decoded from JSON text, and a thrown tool is `ok: false` (MCP isError).
  */
 
+import type { EpisodeBudget } from './budget.js';
+
 export interface ToolOutcome {
   /** Transport: the call returned without throwing. NOT whether it worked (verify.ts decides that). */
   ok: boolean;
   text: string;
   data: unknown;
+  /** True when the call was refused before it reached the tool (deadline or cap): nothing was started. */
+  notRun?: true;
 }
 
 export const short = (o: ToolOutcome, limit = 400) => {
@@ -24,6 +28,14 @@ export const short = (o: ToolOutcome, limit = 400) => {
 export interface Vec { x: number; y: number; z: number }
 
 export interface BodyEvent { seq: number; kind: string; text: string; name?: string }
+
+/**
+ * What the SERVER says this player has crafted, by item name. It tells a table
+ * the bot made from one it found, which the bag and the blocks nearby cannot.
+ */
+export interface PlayerStats {
+  crafted: Record<string, number>;
+}
 
 /** The facts the policy and the goal checks read, each step. */
 export interface BodySnapshot {
@@ -42,12 +54,20 @@ export interface BodySnapshot {
 export interface Body {
   state(): BodySnapshot;
   call(tool: string, args?: Record<string, unknown>): Promise<ToolOutcome>;
+  /**
+   * Ask the server for the player's statistics (NOT a tool; no arm sees it). The
+   * answer describes some moment between this call and its arrival. null = no answer.
+   * It can take seconds: never wait for it while an arm's clock runs.
+   */
+  stats(): Promise<PlayerStats | null>;
   /** World-truth probe (NOT a tool; no arm sees it): what occupies each position. */
   blocks(positions: Vec[]): Array<Vec & { name: string; solid: boolean }>;
   /** Body events since the last drain (notes, reflexes, revive, death). */
   drainEvents(): BodyEvent[];
   /** A brain turn is in flight: idle reflexes keep off the legs. */
   setBusy(busy: boolean): void;
+  /** Charge every later tool call, from any arm, to this episode's budget. */
+  setBudget(budget: EpisodeBudget): void;
 }
 
 /** A tool's raw return → outcome. Strings stay strings; objects travel as JSON text, as over MCP. */

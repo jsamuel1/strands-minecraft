@@ -16,6 +16,7 @@
  *   60 tools the LLM agent arm calls.
  */
 import { DecisionModel, Uncertain, type Question } from '@strands-agents/sdk';
+import { pyJson, stateCharsCap } from './budget.js';
 import { short, type Body, type BodyEvent, type BodySnapshot, type ToolOutcome, type Vec } from './body.js';
 import { checkAction, takeSnapshot, type ActionMeta } from './verify.js';
 import { SelfHostedDecisionModel, type BenchQuestion } from './decider.js';
@@ -44,7 +45,7 @@ export const policyCfg = {
   waitS: num('POLICY_WAIT_S', 5),
 };
 
-/** How much decision state one model is shown — its operating point, recorded per episode. */
+/** How the decision state is projected for one model, recorded per episode. `stateChars` is the shared cap (budget.ts). */
 export interface ContextProfile {
   name: string;
   stateChars: number;
@@ -56,13 +57,15 @@ export interface ContextProfile {
 }
 
 /**
- * v3's profiles (config.py). `decider` is v3's hobson profile: strands-decider
- * serves a 4,096-token window; 7,500 chars of state is ≤ ~3.6k Qwen3.5 tokens at
- * the measured 2.11–2.74 chars/token, leaving room for a 12-option question.
+ * v3's hobson profile (config.py), now the same for every scored policy arm.
+ * strands-decider serves a 4,096-token window; 7,500 chars of state is ≤ ~3.6k
+ * Qwen3.5 tokens at the measured 2.11–2.74 chars/token, leaving room for a
+ * 12-option question. v3 gave Jev 48,000 chars and 64 steps instead.
  */
+const SHARED = { stateChars: stateCharsCap(), historySteps: num('POLICY_HISTORY_STEPS', 12), eventChars: 120, maxEvents: 6, previousStates: true, outcomeChars: 240 };
 export const PROFILES: Readonly<Record<string, ContextProfile>> = Object.freeze({
-  decider: { name: 'decider', stateChars: num('POLICY_STATE_CHARS_DECIDER', 7_500), historySteps: num('POLICY_HISTORY_STEPS_DECIDER', 12), eventChars: 120, maxEvents: 6, previousStates: true, outcomeChars: 240 },
-  jev: { name: 'jev', stateChars: num('POLICY_STATE_CHARS_JEV', 48_000), historySteps: num('POLICY_HISTORY_STEPS_JEV', 64), eventChars: 120, maxEvents: 6, previousStates: true, outcomeChars: 240 },
+  decider: { name: 'decider', ...SHARED },
+  jev: { name: 'jev', ...SHARED },
   clm: { name: 'clm', stateChars: 6_000, historySteps: 6, eventChars: 60, maxEvents: 6, previousStates: false, outcomeChars: 120 },
 });
 
@@ -179,30 +182,53 @@ export interface MacroAction {
 export const RING: Array<[number, number, number]> = [0, 1].flatMap((dy) =>
   ([[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, -1], [1, -1], [-1, 1]] as const).map(([dx, dz]) => [dx, dy, dz] as [number, number, number]));
 
-export async function placeNear(body: Body, item: string): Promise<ToolOutcome> {
+/** The RING around where the body stands now. */
+export function ringSpots(body: Body): Vec[] {
   const p = body.state().pos ?? { x: 0, y: 0, z: 0 };
-  const [x0, y0, z0] = [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)];
-  let last: ToolOutcome = { ok: false, text: 'no spot tried', data: null };
-  for (const [dx, dy, dz] of RING) {
-    last = await body.call('place_block', { item, x: x0 + dx, y: y0 + dy, z: z0 + dz });
-    if (last.ok) return last;
-  }
-  return last;
+  return RING.map(([dx, dy, dz]) => ({ x: Math.floor(p.x) + dx, y: Math.floor(p.y) + dy, z: Math.floor(p.z) + dz }));
 }
 
-export const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** What a macro-action did. `started` is false when not one of its tool calls began, so the body did nothing. */
+export interface ActionRun { outs: ToolOutcome[]; started: boolean }
 
-/** Run the steps in order; stop at the first failure unless tolerant. */
-export async function runAction(a: MacroAction, body: Body, wait: (ms: number) => Promise<void> = sleep): Promise<ToolOutcome[]> {
-  if (a.placeRing) return [await placeNear(body, 'crafting_table')];
+export async function placeNear(body: Body, item: string, deadline: Deadline = NO_DEADLINE, spots: Vec[] = ringSpots(body)): Promise<ActionRun> {
+  let last: ToolOutcome = { ok: false, text: 'no spot tried', data: null };
+  let started = false;
+  for (const spot of spots) {
+    if (deadline.expired()) break;
+    last = await body.call('place_block', { item, ...spot });
+    if (!last.notRun) started = true;
+    if (last.ok) break;
+  }
+  return { outs: [last], started };
+}
+
+export const sleep = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+  if (signal?.aborted) { resolve(); return; }
+  const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+  const timer = setTimeout(done, ms);
+  signal?.addEventListener('abort', done, { once: true });
+});
+
+/** The episode deadline as the brain sees it. */
+export interface Deadline { signal?: AbortSignal; expired: () => boolean }
+const NO_DEADLINE: Deadline = { expired: () => false };
+type Wait = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+/** Run the steps in order; stop at the deadline, and at the first failure unless tolerant. */
+export async function runAction(a: MacroAction, body: Body, wait: Wait = sleep, deadline: Deadline = NO_DEADLINE): Promise<ActionRun> {
+  if (a.placeRing) return placeNear(body, 'crafting_table', deadline, a.meta.spots);
   const outs: ToolOutcome[] = [];
+  let started = false;
   for (const [tool, args] of a.steps) {
+    if (deadline.expired()) { outs.push({ ok: false, text: `The episode time is over: '${tool}' was not run.`, data: null }); break; }
     const out = await body.call(tool, args);
+    if (!out.notRun) started = true;
     outs.push(out.ok || !a.tolerant ? out : { ok: true, text: `(skipped: ${short(out, 80)})`, data: null });
     if (!out.ok && !a.tolerant) break;
   }
-  if (a.waitS) await wait(a.waitS * 1000);
-  return outs;
+  if (a.waitS && !deadline.expired()) await wait(a.waitS * 1000, deadline.signal);
+  return { outs, started };
 }
 
 const COLLECT: ToolStep = ['collect_ground_items', { radius: 8 }];
@@ -502,26 +528,40 @@ export function dropEmpty(d: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-/**
- * JSON text in Python `json.dumps(v, ensure_ascii=False)` default form (`, ` and
- * `: ` separators). v3 measured its state budget with exactly this, so the
- * budget here means the same number of characters.
- */
-export function pyJson(v: unknown): string {
-  if (v === null || v === undefined) return 'null';
-  if (Array.isArray(v)) return `[${v.map(pyJson).join(', ')}]`;
-  if (typeof v === 'object') return `{${Object.entries(v as Record<string, unknown>).filter(([, x]) => x !== undefined).map(([k, x]) => `${JSON.stringify(k)}: ${pyJson(x)}`).join(', ')}}`;
-  if (typeof v === 'number' && Number.isInteger(v) && !Object.is(v, -0)) return String(v);
-  return JSON.stringify(v);
+/** Drop one item from a list or record; false when nothing is left to drop. Copies, never mutates the source. */
+function dropOne(holder: Record<string, unknown>, key: string, end: 'first' | 'last'): boolean {
+  const v = holder[key];
+  if (Array.isArray(v) && v.length) { holder[key] = end === 'first' ? v.slice(1) : v.slice(0, -1); return true; }
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const entries = Object.entries(v);
+    if (!entries.length) return false;
+    holder[key] = Object.fromEntries(end === 'first' ? entries.slice(1) : entries.slice(0, -1));
+    return true;
+  }
+  return false;
 }
+
+const nearbyTrim = (key: string) => (s: Record<string, unknown>) => !!s.nearby && dropOne(s.nearby as Record<string, unknown>, key, 'last');
+
+/** What goes once history is gone: old events first, the farthest of each list, the bag last. */
+const TRIM_ORDER: ReadonlyArray<(s: Record<string, unknown>) => boolean> = [
+  (s) => dropOne(s, 'events_since_last_step', 'first'),
+  (s) => dropOne(s, 'advancements', 'first'),
+  (s) => dropOne(s, 'action_tally', 'first'),
+  ...['mobs', 'furnace', 'crafting_table', 'ores', 'stone', 'trees'].map(nearbyTrim),
+  (s) => dropOne(s, 'threats', 'last'),
+  (s) => dropOne(s, 'inventory', 'last'),
+];
 
 /**
  * The projection the model judges from, bounded by the profile's char budget.
- * `recent_actions[i]` and `previous_states[i]` describe the same step. Trimmed
- * oldest-first; `action_tally`, `advancements` and `budget` always stay.
+ * `recent_actions[i]` and `previous_states[i]` describe the same step and are
+ * trimmed first, oldest first. If the rest is still too large, the least useful
+ * remaining facts go in TRIM_ORDER. `reserved` is what the offered options take
+ * of the same cap. Never returns a state that would put the request over it.
  * Size is measured as v3 measured it (`pyJson`).
  */
-export function decisionState(goal: string, ob: Observation, steps: Step[], budget: Record<string, unknown>, profile: ContextProfile): Record<string, unknown> {
+export function decisionState(goal: string, ob: Observation, steps: Step[], budget: Record<string, unknown>, profile: ContextProfile, reserved = 0): Record<string, unknown> {
   const window = steps.slice(-profile.historySteps);
   let state: Record<string, unknown> = {
     goal,
@@ -544,10 +584,13 @@ export function decisionState(goal: string, ob: Observation, steps: Step[], budg
   };
   if (profile.previousStates) state.previous_states = window.map((s) => s.before);
   state = dropEmpty(state);
-  while (pyJson(state).length > profile.stateChars && Array.isArray(state.recent_actions) && state.recent_actions.length) {
+  const over = () => pyJson(state).length + reserved > profile.stateChars;
+  while (over() && Array.isArray(state.recent_actions) && state.recent_actions.length) {
     state.recent_actions = (state.recent_actions as unknown[]).slice(1);
     if (Array.isArray(state.previous_states)) state.previous_states = (state.previous_states as unknown[]).slice(1);
   }
+  for (const trim of TRIM_ORDER) while (over() && trim(state)) { /* one item at a time */ }
+  if (over()) throw new Error(`decision state and ${reserved} chars of options cannot fit the shared ${profile.stateChars}-char cap`);
   return dropEmpty(state);
 }
 
@@ -588,6 +631,8 @@ export interface Decision {
   usage: { inputTokens?: number; outputTokens?: number };
   options: number;
   stateChars: number;
+  /** Offered options (ids and descriptions), in the same unit. Charged to the state cap with `stateChars`. */
+  optionChars: number;
   outcome: string;
   /** Transport only: every tool call returned. Never shown to the model. */
   transportOk: boolean;
@@ -597,8 +642,10 @@ export interface Decision {
   reason: string;
   lastStepP: number | null;
   probabilitySum: number | null;
-  /** True when this call ended because the episode-owned wall signal fired. */
+  /** True when the step was cancelled before any tool call of an action started. `error` is null if the model had answered. */
   timedOut: boolean;
+  /** False when the time ran out, or the step was cancelled, before the request was sent. */
+  asked: boolean;
   request: { state: Record<string, unknown>; options: Record<string, string> };
 }
 
@@ -606,7 +653,7 @@ export interface PolicyBrainOptions {
   profile: ContextProfile;
   rendering?: OptionRendering;
   now?: () => number;
-  wait?: (ms: number) => Promise<void>;
+  wait?: Wait;
 }
 
 /** Observe → candidates → one ask (next action + last-step judgment) → execute → verify. */
@@ -617,7 +664,7 @@ export class PolicyBrain {
   private blockS: number[] = [];
   readonly rendering: OptionRendering;
   private readonly now: () => number;
-  private readonly wait: (ms: number) => Promise<void>;
+  private readonly wait: Wait;
 
   constructor(readonly model: DecisionModel, readonly body: Body, readonly goal: string, readonly o: PolicyBrainOptions) {
     this.rendering = o.rendering ?? (model instanceof SelfHostedDecisionModel ? 'criteria' : 'question_text');
@@ -625,27 +672,35 @@ export class PolicyBrain {
     this.wait = o.wait ?? sleep;
   }
 
-  async step(cancelSignal?: AbortSignal): Promise<Decision> {
+  async step(cancelSignal?: AbortSignal, late: () => boolean = () => false): Promise<Decision> {
+    const deadline: Deadline = { signal: cancelSignal, expired: () => cancelSignal?.aborted === true || late() };
     const tStart = this.now();
     const ob = await observe(this.body, this.o.profile);
     const acts = candidates(ob);
-    const state = decisionState(this.goal, ob, this.steps, this.budget, this.o.profile);
+    // Options are built from the full observation, so they are world state too: the state gets what they leave.
+    const options = Object.fromEntries(acts.map((a) => [a.id, a.description]));
+    const optionChars = pyJson(options).length;
+    const state = decisionState(this.goal, ob, this.steps, this.budget, this.o.profile, optionChars);
     const questions = buildQuestions(acts, this.steps.length > 0, this.rendering);
-    const request = { state, options: Object.fromEntries(acts.map((a) => [a.id, a.description])) };
+    const request = { state, options };
     const n = this.decisions.length + 1;
     const stateChars = pyJson(state).length;
-    const base = { step: n, options: acts.length, stateChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false } as const;
+    const base = { step: n, options: acts.length, stateChars, optionChars, request, outcome: '', transportOk: true, probabilitySum: null, timedOut: false, asked: true } as const;
+    const payload = serializeState(state);
     const t0 = performance.now();
     let resp;
+    // Checked last, with no work between here and the request: looking around may have used up the time.
+    const asked = !deadline.expired();
     try {
-      resp = await this.model.ask(serializeState(state), questions as Record<string, Question>, { cancelSignal });
+      if (!asked) throw new Error('The episode time is over: the model was not called.');
+      resp = await this.model.ask(payload, questions as Record<string, Question>, { cancelSignal });
     } catch (err) {
-      const timedOut = cancelSignal?.aborted === true;
+      const timedOut = !asked || cancelSignal?.aborted === true;
       const msg = `${err instanceof Error ? err.name : 'Error'}: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300);
       const d: Decision = {
-        ...base, timedOut, action: timedOut ? 'timeout' : 'error', confidence: null, top: [], modelId: null, latencyMs: performance.now() - t0, serverLatencyMs: null,
+        ...base, timedOut, asked, action: timedOut ? 'timeout' : 'error', confidence: null, top: [], modelId: null, latencyMs: performance.now() - t0, serverLatencyMs: null,
         usage: {}, transportOk: false, error: msg, verdict: 'no_effect',
-        check: timedOut ? 'the episode wall deadline cancelled the decision; no action ran' : 'the decision call raised; no action ran',
+        check: !asked ? 'the episode wall deadline passed before the model was asked; no action ran' : timedOut ? 'the episode wall deadline cancelled the decision; no action ran' : 'the decision call raised; no action ran',
         reason: timedOut ? 'episode wall deadline reached' : msg, lastStepP: null,
       };
       this.decisions.push(d);
@@ -673,6 +728,13 @@ export class PolicyBrain {
       lastStepP: lastP === undefined ? null : +lastP.toFixed(4),
       probabilitySum: extras.probabilitySums?.next_action ?? null,
     };
+    // The model answered, but nothing was done with it: a decision, not a step.
+    const outOfTime = (check: string): Decision => {
+      Object.assign(d, { timedOut: true, action: 'timeout', transportOk: false, check, reason: 'episode wall deadline reached' });
+      this.decisions.push(d);
+      return d;
+    };
+    if (deadline.expired()) return outOfTime('the answer came after the episode wall deadline; no action ran');
     const act = acts.find((a) => a.id === d.action);
     let modelOutcome = '';
     if (!act) {
@@ -681,11 +743,16 @@ export class PolicyBrain {
       [d.verdict, d.check, d.reason] = ['no_effect', 'no such option; nothing ran', d.error];
     } else {
       const plan = act.meta.plan ?? null;
-      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now());
+      // Every verdict reads what the body already sees, so checking never waits for the server on the arm's time.
+      const spots = act.placeRing ? ringSpots(this.body) : [];
+      const before = await takeSnapshot(this.body, HOSTILE, plan, this.now(), spots);
       this.body.setBusy(true);
-      let outs: ToolOutcome[];
-      try { outs = await runAction(act, this.body, this.wait); } finally { this.body.setBusy(false); }
-      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now());
+      let run: ActionRun;
+      try { run = await runAction(act.placeRing ? { ...act, meta: { ...act.meta, spots } } : act, this.body, this.wait, deadline); } finally { this.body.setBusy(false); }
+      // Judged by what started, not by the clock now: an action the deadline interrupted is still a step.
+      if (!run.started && deadline.expired()) return outOfTime(`'${act.id}' was chosen in time, but the episode wall deadline passed before it could start; no action ran`);
+      const { outs } = run;
+      const after = await takeSnapshot(this.body, HOSTILE, plan, this.now(), spots);
       d.transportOk = outs.every((o) => o.ok);
       const full = outs.map((o) => o.text).join(' | ');
       d.outcome = outs.map((o) => short(o, 160)).join(' | ').slice(0, 400);

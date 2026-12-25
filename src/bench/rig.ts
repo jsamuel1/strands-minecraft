@@ -19,6 +19,7 @@ import type { InvokableTool, Tool, ToolContext, ToolResultBlock, ToolStreamGener
 import type { LiveBody } from '../body.js';
 import { allTools } from '../tools/index.js';
 import { guardTools } from '../tools/connection-guard.js';
+import { executeDirectTool } from '../tools/sdk-exec.js';
 import { startSentinel, type SentinelHandle } from '../sentinel.js';
 import { startReflexes, type ReflexHandle } from '../reflexes.js';
 import { legs, registerLegs } from '../legs.js';
@@ -26,7 +27,8 @@ import { wireBodyRails } from '../body-rails.js';
 import { systemNoteFor, classifyMessage } from '../chatrail.js';
 import { inventoryHighlights } from '../digest.js';
 import { carriedView, countCarried } from '../tools/helpers.js';
-import { errorOutcome, toOutcome, type Body, type BodyEvent, type BodySnapshot, type ToolOutcome, type Vec } from './body.js';
+import { budgetTools, READ_ONLY_TOOLS, type EpisodeBudget } from './budget.js';
+import { errorOutcome, toOutcome, type Body, type BodyEvent, type BodySnapshot, type PlayerStats, type ToolOutcome, type Vec } from './body.js';
 
 /** Reflexes that move the body or collect on their own — off for every arm, so a gain is the brain's. */
 export const REFLEX_MODES_OFF = 'item_magnet,elbow_room,idle_staring';
@@ -75,14 +77,33 @@ export function countingTools<T extends Tool>(tools: T[], counters: { toolCalls:
   }));
 }
 
+/** "Crafted" in the server's registry of statistic categories; the packet names items by number. */
+const STAT_CRAFTED = 1;
+
+/** Fold one `statistics` packet in. The server sends absolute values, and only those that changed. */
+export function applyStatistics(stats: PlayerStats, packet: unknown, itemName: (id: number) => string | undefined): void {
+  for (const e of (packet as { entries?: Array<{ categoryId: number; statisticId: number; value: number }> })?.entries ?? []) {
+    const name = e.categoryId === STAT_CRAFTED && itemName(e.statisticId);
+    if (name) stats.crafted[name] = e.value;
+  }
+}
+
+type StatsClient = { on(event: 'statistics', fn: (p: unknown) => void): void; write(name: string, data: object): void };
+
 export class Rig implements Body {
+  /** What an arm is given: every call is checked against the episode budget as it starts. */
   readonly tools: MountedTool[];
+  /** The same counted tools without that check, for the harness's own reads. */
+  private readonly unbudgeted: MountedTool[];
   readonly counters = { toolCalls: 0, toolErrors: 0, deaths: 0, reconnects: 0 };
   readonly toolCounts: Record<string, number> = {};
   private events: BodyEvent[] = [];
   private seq = 0;
   private busy = false;
   private inFlight = 0;
+  private budget: EpisodeBudget | null = null;
+  private readonly playerStats: PlayerStats = { crafted: {} };
+  private statsAsked: Array<(s: PlayerStats | null) => void> = [];
   sentinel: SentinelHandle | null = null;
   reflexes: ReflexHandle | null = null;
 
@@ -91,7 +112,17 @@ export class Rig implements Body {
     // capture_view needs the prismarine viewer (a port + headless Chrome) — not part of the benchmark.
     const base = allTools(bot).filter((t) => t.toolSpec.name !== 'capture_view');
     const guarded = guardTools(base, { epoch: body.epoch, detail: () => `The body was ${bot.username} at the time of the drop.` });
-    this.tools = countingTools(guarded, this.counters, this.toolCounts);
+    // Budget outermost: a refused call never reaches the counters or the body.
+    this.unbudgeted = countingTools(guarded, this.counters, this.toolCounts);
+    this.tools = budgetTools(this.unbudgeted, () => this.budget);
+    body.onEachBot((b) => {
+      // A new connection never answers the old one's requests.
+      for (const answered of this.statsAsked.splice(0)) answered(null);
+      (b as { _client?: StatsClient })._client?.on('statistics', (p) => {
+        applyStatistics(this.playerStats, p, (id) => b.registry.items[id]?.name);
+        this.statsAsked.shift()?.({ crafted: { ...this.playerStats.crafted } });
+      });
+    });
     if (opts.rails === false) return;
     const note = (text: string) => this.push('note', text);
     const reflex = (name: string, prompt: string) => this.push('reflex', prompt, name);
@@ -122,16 +153,34 @@ export class Rig implements Body {
 
   setBusy(b: boolean) { this.busy = b; }
 
+  setBudget(b: EpisodeBudget) { this.budget = b; }
+
   async call(tool: string, args: Record<string, unknown> = {}): Promise<ToolOutcome> {
-    const t = this.tools.find((x) => x.toolSpec.name === tool);
+    // A read here is the harness looking, never a model's tool call. It stays possible after the deadline: the final verdict needs it.
+    const reading = READ_ONLY_TOOLS.has(tool);
+    const t = (reading ? this.unbudgeted : this.tools).find((x) => x.toolSpec.name === tool);
     if (!t) return { ok: false, text: `No tool named '${tool}' on this body.`, data: null };
     this.inFlight += 1;
+    const budget = reading ? null : this.budget;
+    const charged = budget?.actions;
     try {
-      if (typeof t.invoke !== 'function') {
-        return { ok: false, text: `Tool '${tool}' cannot be invoked directly.`, data: null };
-      }
-      return toOutcome(await t.invoke(args));
-    } catch (err) { return errorOutcome(err); } finally { this.inFlight -= 1; }
+      return toOutcome(await executeDirectTool(t, args, { cancelSignal: budget?.signal ?? undefined }));
+    } catch (err) {
+      // An acting call is charged as it starts. Direct calls run one at a time, so no charge means it never did.
+      return budget && budget.actions === charged ? { ...errorOutcome(err), notRun: true } : errorOutcome(err);
+    } finally { this.inFlight -= 1; }
+  }
+
+  stats(timeoutMs = 3_000): Promise<PlayerStats | null> {
+    const client = (this.body.bot as { _client?: StatsClient })._client;
+    if (!client) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), timeoutMs);
+      const answered = (s: PlayerStats | null) => { clearTimeout(timer); resolve(s); };
+      try { client.write('client_command', { actionId: 1 }); } catch { answered(null); return; }
+      // Answers come in request order. A timed-out request keeps its place, so a late answer is never taken for the next one's.
+      this.statsAsked.push(answered);
+    });
   }
 
   blocks(positions: Vec[]) { return probeBlocks(this.body.bot, positions); }

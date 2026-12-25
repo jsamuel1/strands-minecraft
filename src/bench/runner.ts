@@ -13,8 +13,9 @@ import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import type { DecisionModel, Model } from '@strands-agents/sdk';
 import type { Task } from './tasks.js';
-import { newEpisode, type Episode } from './episode.js';
-import { buildAgent, runAgent, runPolicy, type Marks, goalState } from './loops.js';
+import { limitsFor } from './budget.js';
+import { newEpisode, recordLimits, type Episode } from './episode.js';
+import { buildAgent, runAgent, runPolicy } from './loops.js';
 import { PROFILES, type ContextProfile } from './policy.js';
 import { worldCfg, World } from './world.js';
 
@@ -53,6 +54,7 @@ export async function runEpisode(o: EpisodeOptions): Promise<Episode> {
     run_id: o.runId, arm: o.arm.arm, kind: o.arm.kind, model_label: o.arm.label, task: o.task.id, episode: o.n,
     seed: worldCfg.seed, mc_version: worldCfg.version, brain_commit: gitCommit(), strands_sdk: SDK_VERSION,
   });
+  recordLimits(ep, limitsFor(o.task));
   const t0 = performance.now();
   const world = new World(o.ports[0], o.ports[1]);
   const mem = mkdtempSync(join(tmpdir(), 'mcbench-mem-'));
@@ -76,18 +78,16 @@ export async function runEpisode(o: EpisodeOptions): Promise<Episode> {
     const { Rig } = await import('./rig.js');
     const live = await createLiveBody({ host: '127.0.0.1', port: o.ports[0], username: 'StrandsBot', version: worldCfg.version });
     rig = new Rig(live);
-    const marks: Marks = {};
-    await goalState(rig, marks); // baseline: tables in reach before the brain acts
     ep.setup_s = +((performance.now() - t0) / 1000).toFixed(1);
     if (o.arm.kind === 'policy') {
-      await runPolicy(ep, o.arm.model(), o.arm.profile, o.task, rig, marks);
+      await runPolicy(ep, o.arm.model(), o.arm.profile, o.task, rig);
     } else {
       const { SYSTEM_PROMPT } = await import('../agent.js');
       const { worldDigest } = await import('../digest.js');
       const bot = live.bot;
       const agent = buildAgent(await o.arm.model(), rig.tools, SYSTEM_PROMPT.replace('{username}', bot.username));
       const digestBody = Object.assign(rig, { digest: () => worldDigest(bot, { threats: () => rig!.sentinel?.threats() ?? [] }) });
-      await runAgent(ep, agent, o.task, digestBody, marks);
+      await runAgent(ep, agent, o.task, digestBody);
       ep.actions = Object.entries(rig.toolCounts).map(([k, v]) => `${k}x${v}`);
       if (!ep.answering_models.length) ep.answering_models = [o.arm.label];
     }
