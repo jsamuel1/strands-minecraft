@@ -3,7 +3,7 @@
 Guide for AI coding agents working in **strands-minecraft** — a Minecraft bot
 where every bot *is* a [Strands](https://github.com/strands-agents) agent and
 the full mineflayer surface is exposed as tools. ~18k lines of TypeScript,
-92 test files, runs through `tsx` (no build step to run).
+93 test files, runs through `tsx` (no build step to run).
 
 Human docs live in `README.md` (features + how to play). This file is the
 map for *changing the code*.
@@ -51,7 +51,7 @@ prints `🚨 memory ceiling is fiction` at boot when the numbers don't hold
 ## Develop
 
 ```bash
-npm test                 # tsx --test test/*.test.ts  (74 files)
+npm test                 # tsx --test test/*.test.ts  (93 files)
 npm run typecheck        # tsc --noEmit  +  tsc --noEmit -p tsconfig.test.json
 npm run dev              # tsx watch — restarts on save
 ```
@@ -89,6 +89,26 @@ first; it is the spine.
 | Web | `web.ts`, `web/*` | dashboard: first-person video + full inner-life feed + composer + `/voice` WS; passkey auth (`web/auth.ts`). Ports 3008 (dashboard) + 3007 (viewer). |
 | Config | `config.ts` | **every tunable in one registry** with env override + a "why this default". |
 | Memcheck | `memcheck.ts` | boot-time memory-ceiling audit + a runtime probe that names the growing structure (issue #44). |
+
+---
+
+## The Python brain + body sidecar
+
+`src/sidecar.ts` runs a body WITHOUT a TS brain: mineflayer, body, legs,
+reflexes, sentinel, chatrail and the pain/hunger/death rails (`src/body-rails.ts`,
+shared with `index.ts`) stay in Node. Each body is exposed on one loopback port
+(`SIDECAR_PORT`, 3010) as `POST /mcp/<body>` (stateless MCP, the tools' zod-
+generated schemas), `GET /events/<body>` (seq'd ring of notes, reflex asks,
+verified player chat, revive, gave-up; peer bots are logged and never become
+`chat`), `GET /state/<body>` (digest + Δ snapshot + counters) and
+`POST /busy/<body>`. `npm run sidecar`.
+
+`brain/` is the Python brain on strands-py (see `brain/README.md`): session
+fork/fold, NoteQueue, journeys, thinker, config registry, and a model factory
+that also runs System One decision models (Jev, Kev, CLM) as a policy that picks
+from code-built legal macro-actions. `brain/src/mcbench` is the benchmark.
+Run `cd brain && uv sync --extra dev && uv run pytest && uv run ruff check src tests
+&& uv run mypy src` alongside `npm test` and `npm run typecheck`.
 
 ---
 
@@ -158,6 +178,6 @@ src/
 ├── body-rails.ts   pain / hunger / death rails, shared by index.ts and bench/
 ├── bench/          SDK-native decider benchmark (npm run bench; docs/bench/sdk-native.md)
 └── tools/          61 game tools by domain
-test/               92 node:test files (fake world + fake bot)
+test/               93 node:test files (fake world + fake bot)
 docs/               landing page + numbers.json + findings/
 ```

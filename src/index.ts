@@ -465,7 +465,8 @@ const main = async () => {
     void run(prompt).finally(() => { reflexInFlight = false; });
   };
   // Pain, hunger and death — one shared copy (src/body-rails.ts), because the
-  // benchmark harness (src/bench/) drives this same body in-process and needs
+  // benchmark harness (src/bench/) drives this same body in-process, and the
+  // Python brain drives it through the MCP sidecar (src/sidecar.ts); both need
   // the same facts. Policy (what a turn costs) stays here.
   wireBodyRails(body, {
     note: queueNote,

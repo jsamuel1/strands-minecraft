@@ -296,9 +296,11 @@ curl -s localhost:8099/health
 Use `--device cuda` on a GPU host. Point the harness elsewhere with
 `STRANDS_DECIDER_URL`.
 
-**2. Smoke episode:**
+**2. Smoke episode.** Pull the server image first: a run is refused when the
+image has no local digest.
 
 ```bash
+docker pull "${BENCH_MC_IMAGE:-itzg/minecraft-server:latest}"
 npm run bench -- run --arms decider --tasks wood_tools --n 1 --run-id smoke
 npm run bench -- report bench-results/sdk-native/smoke
 ```

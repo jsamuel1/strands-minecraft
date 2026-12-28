@@ -1,6 +1,6 @@
 {
   "generated_by": "scripts/site-numbers.mjs",
-  "commit": "a8e7631",
+  "commit": "cbbc33d",
   "version": "0.1.0",
   "node": ">=22",
   "license": "MIT",
@@ -259,10 +259,10 @@
     "write_book": "src/tools/inventory.ts:363",
     "write_sign": "src/tools/world.ts:358"
   },
-  "testFiles": 92,
-  "testCases": 962,
-  "loc": 24583,
-  "srcFiles": 73,
+  "testFiles": 93,
+  "testCases": 977,
+  "loc": 25025,
+  "srcFiles": 74,
   "rails": 7,
   "routes": [
     {
@@ -356,8 +356,8 @@
       "path": "AGENTS.md",
       "title": "AGENTS.md",
       "hook": "Guide for AI coding agents working in strands-minecraft — a Minecraft bot where every bot is a Strands agent and the full mineflayer surface is exposed as tools.",
-      "words": 1411,
-      "minutes": 7
+      "words": 1573,
+      "minutes": 8
     }
   ],
   "findings": {
